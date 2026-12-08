@@ -11,7 +11,7 @@ import json
 import pytest
 
 from sensei import agent as agent_mod
-from sensei.agent import SenseiAgent, course_codes, split_thinking
+from sensei.agent import SenseiAgent, course_codes, remember, split_thinking
 from sensei.audit import AuditLog
 from sensei.mcp_service import mcp
 from sensei.tools import (ToolValidationError, mcp_tool_to_ollama, parse_arguments,
@@ -141,14 +141,30 @@ class TestAgentLoop:
         assert [c[0] for c in tools.calls] == ["find_courses", "get_section_details"]
         assert r.steps == 3
 
-    def test_history_keeps_only_user_and_assistant(self, mcp_tools):
-        agent, llm, _ = make(mcp_tools, use(call("find_courses", query="art")),
-                             say("Here are art courses."), say("You're welcome."))
-        run(agent, "art?")
+    def test_history_keeps_compact_tool_memory(self, mcp_tools):
+        """Past turns keep a compact record of searches, so the model sees itself searching."""
+        agent, llm, _ = make_real(mcp_tools, use(call("find_courses", query="code")),
+                                  say("CS 108 is your start."), say("You're welcome."))
+        run(agent, "coding?")
         run(agent, "thanks")
-        assert [m["role"] for m in agent.history] == ["user", "assistant"] * 2
+        roles = [m["role"] for m in agent.turns[0]]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        memory = agent.turns[0][2]["content"]
+        assert memory.startswith("[earlier] Found") and "CS 108 Introduction to Computing" in memory
+        assert len(memory) < 1000                               # compact, not the full JSON
         sent = llm.requests[-1]["messages"]
-        assert not any(m["role"] == "tool" for m in sent)
+        assert any(m["role"] == "tool" and "[earlier]" in m["content"] for m in sent)
+
+    def test_history_window_never_orphans_tool_messages(self, mcp_tools):
+        replies = []
+        for i in range(6):
+            replies += [use(call("find_courses", query=f"topic{i}")), say(f"answer {i}")]
+        agent, _, _ = make_real(mcp_tools, *replies)
+        for i in range(6):
+            run(agent, f"question {i}")
+        h = agent.history
+        assert h[0]["role"] == "user" and h[0]["content"] == "question 2"   # last 4 turns
+        assert sum(m["role"] == "user" for m in h) == agent_mod.MAX_HISTORY_TURNS
 
 
 # ---- guardrails --------------------------------------------------------------
@@ -293,7 +309,7 @@ class TestGrounding:
             say("CS 300: Special Topics: Human-Centered AI is your path."), audit=audit)
         r = run(agent, "I want to study artificial intelligence and its impact on society")
         assert tools.calls == [("find_courses",
-                                {"query": "study artificial ai intelligence impact society"})]
+                                {"query": "study artificial intelligence impact society"})]
         assert r.text.startswith("CS 300")
         assert llm.requests[-1]["tools"] is None            # must answer, no more tools
         events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
@@ -324,6 +340,120 @@ class TestGrounding:
         agent, llm, _ = make(mcp_tools, say("What subject calls to you?"))
         assert run(agent, "hi").text == "What subject calls to you?"
         assert len(llm.requests) == 1
+
+
+# ---- unsearched "nothing found" claims (the copycat collapse) ---------------
+class EmptySearchTools(FakeTools):
+    """First search finds nothing (like 'beginner coding' did); later ones find CS 300."""
+
+    async def __call__(self, name, args):
+        self.calls.append((name, args))
+        if len(self.calls) == 1:
+            return json.dumps({"query": args.get("query"), "total_courses": 0, "results": []})
+        return json.dumps({"total_courses": 1, "results": [
+            {"course": "CS 300", "title": "Special Topics: Human-Centered AI",
+             "sections": [{"section": "CS 300-A"}], "description": "AI."}]})
+
+
+class TestUnsearchedClaims:
+    def test_claim_after_real_empty_search_is_allowed(self, mcp_tools):
+        agent = SenseiAgent(FakeLLM(use(call("find_courses", query="robotics")),
+                                    say("No courses on robotics this fall, young grasshopper.")),
+                            mcp_tools, EmptySearchTools())
+        assert run(agent, "robotics?").text.startswith("No courses on robotics")
+
+    def test_claim_without_searching_is_blocked(self, mcp_tools, tmp_path):
+        audit = AuditLog(session_id="lie", path=tmp_path / "a.jsonl")
+        tools = EmptySearchTools()
+        tools.calls.append(("warmup", {}))   # skip the empty first result
+        llm = FakeLLM(say("I couldn't find any courses on artificial intelligence."),
+                      use(call("find_courses", query="artificial intelligence")),
+                      say("CS 300: Special Topics: Human-Centered AI is your path."))
+        agent = SenseiAgent(llm, mcp_tools, tools, audit=audit)
+        r = run(agent, "artificial intelligence classes")
+        assert r.text.startswith("CS 300")
+        assert "did not search" in llm.requests[1]["messages"][-1]["content"]
+        events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
+        assert any(e["event"] == "guardrail" and e["rule"] == "unsearched_claim" for e in events)
+
+    def test_stubborn_unsearched_claim_gets_forced_search(self, mcp_tools):
+        tools = EmptySearchTools()
+        tools.calls.append(("warmup", {}))
+        llm = FakeLLM(say("I couldn't find any courses on machine learning."),
+                      say("Still nothing on machine learning, sorry."),
+                      say("CS 300: Special Topics: Human-Centered AI touches on this."))
+        agent = SenseiAgent(llm, mcp_tools, tools)
+        r = run(agent, "machine learning")
+        assert tools.calls[1:] == [("find_courses", {"query": "machine"})]  # forced search
+        assert r.text.startswith("CS 300")
+
+    @pytest.mark.parametrize("text", [
+        "I couldn't find any courses on AI.", "There are no classes on robotics.",
+        "Still nothing on machine learning, sorry.", "Calvin doesn't offer any AI courses.",
+        "That isn't available this fall.", "Try searching for 'data science'.",
+        "No matching courses, young grasshopper.", "We don't have any robotics classes."])
+    def test_claim_phrasings_detected(self, text):
+        assert agent_mod.NO_RESULTS_CLAIM.search(text)
+
+    @pytest.mark.parametrize("text", [
+        "CS 108 has no prerequisites listed.", "What subject calls to you?",
+        "CS 300 is a great fit; seats are open."])
+    def test_normal_replies_not_flagged(self, text):
+        assert not agent_mod.NO_RESULTS_CLAIM.search(text)
+
+    def test_never_tells_student_to_search_without_searching(self, mcp_tools):
+        llm = FakeLLM(say("Try searching for keywords like 'intelligent systems'."),
+                      use(call("find_courses", query="intelligent systems")),
+                      say("CS 300: Special Topics: Human-Centered AI fits."))
+        tools = EmptySearchTools()
+        tools.calls.append(("warmup", {}))
+        r = run(SenseiAgent(llm, mcp_tools, tools), "intelligent systems")
+        assert r.text.startswith("CS 300")
+
+    def test_the_six_turn_collapse(self, mcp_tools):
+        """Real session 2026-12-08 14:26: after one empty search, the model answered every
+        later question with 'I couldn't find...' without searching. Each such reply must
+        now be blocked and turned into a real search."""
+        tools = EmptySearchTools()
+        llm = FakeLLM(
+            # turn 1: real search, empty -> honest "couldn't find" is allowed
+            use(call("find_courses", query="beginner coding")),
+            say("I couldn't find any courses on beginner coding."),
+            # turn 2: lazy copycat reply -> blocked -> model searches -> real answer
+            say("I couldn't find any courses on artificial intelligence."),
+            use(call("find_courses", query="artificial intelligence")),
+            say("CS 300: Special Topics: Human-Centered AI is your path."))
+        agent = SenseiAgent(llm, mcp_tools, tools)
+        run(agent, "I'm interested in learning how to code. What classes can I take?")
+        r = run(agent, "artificial intelligence classes")
+        assert r.text.startswith("CS 300")
+        assert [c[1]["query"] for c in tools.calls] == ["beginner coding",
+                                                        "artificial intelligence"]
+        # turn 1's search is still visible to the model in turn 2
+        sent = llm.requests[2]["messages"]
+        assert any(m["role"] == "tool" and "beginner coding" not in m.get("content", "")
+                   and "[earlier]" in m.get("content", "") for m in sent)
+
+
+# ---- compact memory from real tool output -------------------------------------
+class TestRemember:
+    def test_real_find_courses_output(self):
+        from sensei.mcp_service import find_courses
+        msgs = remember("find_courses", {"query": "computer science for beginners"},
+                        find_courses("computer science for beginners"))
+        assert msgs[0]["tool_calls"][0]["function"]["name"] == "find_courses"
+        assert "CS 108 Introduction to Computing (sections A, B)" in msgs[1]["content"]
+        assert len(msgs[1]["content"]) <= 920
+
+    def test_real_section_details_output(self):
+        from sensei.mcp_service import get_section_details
+        msgs = remember("get_section_details", {"section_name": "CS 108-A"},
+                        get_section_details("CS 108-A"))
+        assert "CS 108-A: Introduction to Computing" in msgs[1]["content"]
+
+    def test_weird_output_never_crashes(self):
+        assert remember("find_courses", {}, '{"results": ["x", 3]}')[1]["role"] == "tool"
+        assert remember("find_courses", {}, "not json")[1]["content"] == "[earlier] not json"
 
 
 # ---- tool calls written as text ---------------------------------------------

@@ -210,16 +210,6 @@ would you your about also any just like learn learning get know need take want w
 interested really much many help find show tell""".split())
 
 
-# Tiny synonym map for the exact-word catalog search. A stopgap until hybrid
-# (embedding) search lands; the eval set will show what it's missing.
-_SYNONYMS = {
-    "code": ["programming", "computing"], "coding": ["programming", "computing"],
-    "coder": ["programming"], "programmer": ["programming"],
-    "ai": ["artificial", "intelligence"], "artificial": ["ai"],
-    "beginner": ["introduction"], "beginners": ["introduction"], "intro": ["introduction"],
-}
-
-
 def keyword_query(message: str, limit: int = 12) -> str:
     """Content words from a student's message, for the forced-search fallback.
 
@@ -228,11 +218,9 @@ def keyword_query(message: str, limit: int = 12) -> str:
     """
     words = re.findall(r"[a-z][a-z'-]*", (message or "").lower())
     seen, out = set(), []
-    for w in words:
-        if w in _STOPWORDS or (len(w) <= 2 and w != "ai"):
+    for w in words:   # synonyms are expanded by the search server itself
+        if w in _STOPWORDS or (len(w) <= 2 and w != "ai") or w in seen:
             continue
-        for term in [w, *_SYNONYMS.get(w, [])]:
-            if term not in seen:
-                seen.add(term)
-                out.append(term)
+        seen.add(w)
+        out.append(w)
     return " ".join(out[:limit])

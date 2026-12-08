@@ -33,8 +33,18 @@ MAX_TOOL_CALLS_PER_TURN = 5      # stop runaway loops
 MAX_MODEL_STEPS_PER_TURN = 6     # model calls per turn (tool rounds + final answer)
 MAX_USER_MESSAGE_CHARS = 1000    # reject pasted essays / prompt-stuffing
 MAX_TOOL_RESULT_CHARS = 12000    # worst-case search is ~10K chars (~2.5K tokens)
-MAX_HISTORY_MESSAGES = 12        # past user/assistant messages sent each turn
+MAX_HISTORY_TURNS = 4            # past turns sent each time (each keeps its tool memory)
 MAX_GROUNDING_RETRIES = 1        # chances to fix a reply that names unverified courses
+
+# A reply claiming nothing was found. Only allowed if a search actually ran this turn.
+NO_RESULTS_CLAIM = re.compile(
+    r"(could ?n[o']?t|can ?n[o']?t|did ?n[o']?t|unable to|wasn'?t able to) (find|locate)"
+    r"|\bno (matching |relevant |such )?(courses|classes|results|matches|sections|options)"
+    r"|\bnothing (on|about|for|found|matches|related|in)"
+    r"|(there are|there's|there is) no\b|(is|are)n'?t any\b|do(es)? ?n[o']?t (have|offer) any"
+    r"|(not|n't) (offered|available|in the catalog|found)"
+    r"|try (searching|looking|keywords)", re.I)
+SEARCH_TOOLS = {"find_courses", "find_sections_by_department"}
 
 # Course codes like "CS 108", "BIOL 141L", "CS 108-A" (section suffix ignored)
 COURSE_CODE = re.compile(r"\b([A-Z]{2,5}) ?(\d{3}[A-Z]?)(?:-[A-Z0-9]+)?\b")
@@ -49,14 +59,17 @@ Rules:
 - Recommend only courses that a tool returned in this conversation. Never invent a course, \
 section, title, time, or instructor. Never imagine or simulate what a search would return.
 - Every new topic needs a new search, including follow-up questions. If you have not searched \
-for it yet, call find_courses before naming any course.
+for it yet, search before naming any course.
+- Never tell the student a topic has no courses unless you searched for it in this same turn. \
+If a search finds nothing useful, search again yourself with different words (the subject name \
+often works) before answering.
+- Never ask the student to search or suggest keywords for them to type. Searching is your job.
 - Write a course as its course code and exact title from the tool, then its sections, e.g. \
 "CS 108: Introduction to Computing (sections A and B)". Sections of one course are the same class \
 at different times, so never list them as separate courses.
 - If the student's request is clear enough to search, search right away. If it is too vague, \
 ask one short question first.
 - Search with the key topic words from the student's request, not their whole sentence.
-- If a search finds nothing useful, say so and suggest different keywords. Do not guess.
 - Recommend 2-4 courses at most. For each, give one or two sentences from its description on \
 what it covers and who it suits. When courses look alike, explain how they differ.
 - Mention days/times and open seats when they help the student choose. Point out full or closed sections.
@@ -107,7 +120,10 @@ class SenseiAgent:
         self.ollama_tools = [mcp_tool_to_ollama(t) for t in tools]
         # Allowlist: the only tools the model may call, with their schemas
         self.schemas = {t["function"]["name"]: t["function"]["parameters"] for t in self.ollama_tools}
-        self.history: list[dict] = []   # finished user/assistant exchanges only
+        # One entry per finished turn: the user message, a compact record of every tool
+        # call and its result, and the final answer. Keeping the tool memory matters:
+        # without it the model sees itself "answering without searching" and copies that.
+        self.turns: list[list[dict]] = []
         # Every course code that appeared in any tool result this session. A reply may
         # only name courses in this set: that's the grounding guardrail.
         self.grounded: set[str] = set()
@@ -127,9 +143,10 @@ class SenseiAgent:
             return TurnResult(text=text)
 
         messages = [{"role": "system", "content": self.system_prompt},
-                    *self.history[-MAX_HISTORY_MESSAGES:],
+                    *self.history,
                     {"role": "user", "content": user_message}]
         records: list[ToolCallRecord] = []
+        memory: list[dict] = []     # compact tool calls + results kept for later turns
         seen: dict[str, str] = {}   # (tool+args) -> result, for duplicate calls
         text = ""
         step = 0
@@ -176,9 +193,16 @@ class SenseiAgent:
                 text = visible.replace(FAREWELL, "").strip()
                 # Guardrail: raw tool syntax must never reach the student
                 problem = None
+                searched = any(r.tool in SEARCH_TOOLS and r.status in ("ok", "duplicate")
+                               for r in records)
                 if mentions_tool_syntax(text, self.schemas):
                     problem = "tool_syntax"
                     self.audit.event("guardrail", rule="tool_syntax_in_reply", detail=text[:200],
+                                     action="reply blocked")
+                elif not searched and NO_RESULTS_CLAIM.search(text):
+                    # Guardrail: "I couldn't find any..." without having searched is a lie
+                    problem = "unsearched_claim"
+                    self.audit.event("guardrail", rule="unsearched_claim", detail=text[:200],
                                      action="reply blocked")
                 else:
                     # Guardrail: every course named must have come from a tool result
@@ -202,6 +226,9 @@ class SenseiAgent:
                     if problem == "ungrounded":
                         what = (f"Your reply named {', '.join(ungrounded)}, which no search "
                                 "returned, so they may not exist.")
+                    elif problem == "unsearched_claim":
+                        what = ("You told the student nothing was found, but you did not search "
+                                "in this turn.")
                     else:
                         what = "Your reply contained tool syntax, which the student must never see."
                     messages.append({"role": "system", "content": what + (
@@ -219,14 +246,16 @@ class SenseiAgent:
                     messages.append({"role": "assistant", "content": "", "tool_calls": [forced]})
                     name, result = await self._run_call(forced, step, records, seen)
                     messages.append({"role": "tool", "tool_name": name, "content": result})
+                    if records[-1].status == "ok":
+                        memory += remember(name, records[-1].args, result)
                     messages.append({"role": "system", "content":
                         "Answer the student now in plain words, recommending only courses from "
                         "these search results. If none fit, say so."})
                     continue
                 self.audit.event("guardrail", rule=problem, action="reply replaced with fallback")
-                text = ("Forgive me, young grasshopper. I could not confirm those courses in "
-                        "the Calvin catalog, so I will not guess. Tell me a little more about "
-                        "what you want to study and I will search again.")
+                text = ("Forgive me, young grasshopper. I could not confirm an answer in the "
+                        "Calvin catalog, so I will not guess. Tell me a little more about what "
+                        "you want to study and I will search again.")
                 break
 
             messages.append({"role": "assistant", "content": visible, "tool_calls": calls})
@@ -240,17 +269,24 @@ class SenseiAgent:
                 else:
                     name, result = await self._run_call(call, step, records, seen)
                 messages.append({"role": "tool", "tool_name": name, "content": result})
+                if records[-1].status == "ok":
+                    memory += remember(name, records[-1].args, result)
 
         if not text:
             text = ("The path is clouded, young grasshopper. I could not find an answer. "
                     "Try asking another way.")
             self.audit.event("guardrail", rule="empty_reply", action="fallback message")
 
-        self.history += [{"role": "user", "content": user_message},
-                         {"role": "assistant", "content": text}]
+        self.turns.append([{"role": "user", "content": user_message}, *memory,
+                           {"role": "assistant", "content": text}])
         self.audit.event("assistant_message", content=text, steps=step,
                          tool_calls=len(records))
         return TurnResult(text=text, tool_calls=records, steps=step)
+
+    @property
+    def history(self) -> list[dict]:
+        """Messages from the last few finished turns, tool memory included."""
+        return [m for turn in self.turns[-MAX_HISTORY_TURNS:] for m in turn]
 
     # ---- internals ---------------------------------------------------------
     async def _run_call(self, call: dict, step: int, records: list[ToolCallRecord],
@@ -301,6 +337,40 @@ class SenseiAgent:
             self.grounded |= course_codes(result)
         log(status, args, result, latency, error)
         return name, result
+
+
+def remember(name: str, args: dict, result: str) -> list[dict]:
+    """Compact tool call + result to keep in history: enough to show the model that it
+    searched and what came back (so "that one" resolves), without the full JSON."""
+    call = {"role": "assistant", "content": "",
+            "tool_calls": [{"function": {"name": name, "arguments": args}}]}
+    try:
+        summary = _summarize_result(result)
+    except Exception:  # noqa: BLE001 - odd tool output must never break the turn
+        summary = (result or "")[:400]
+    return [call, {"role": "tool", "tool_name": name, "content": "[earlier] " + summary[:900]}]
+
+
+def _summarize_result(result: str) -> str:
+    try:
+        data = json.loads(result)
+    except (json.JSONDecodeError, TypeError):
+        data = None
+    if isinstance(data, dict) and "results" in data:            # find_courses
+        found = "; ".join(
+            f"{r.get('course')} {r.get('title')} (sections "
+            f"{', '.join(x['section'].rsplit('-', 1)[-1] for x in r.get('sections', []) if x.get('section'))})"
+            for r in data["results"]) or "nothing"
+        summary = f"Found {data.get('total_courses', 0)} courses. Top: {found}"
+    elif isinstance(data, dict) and "sections" in data:          # department listing
+        names = [f"{x.get('section_name')} {x.get('title')}" for x in data["sections"][:15]]
+        summary = f"{data.get('department')}: {data.get('total_sections')} sections. " + "; ".join(names)
+    elif isinstance(data, dict) and "section_name" in data:      # section details
+        summary = (f"{data['section_name']}: {data.get('title')}, {data.get('meeting_patterns')}, "
+                   f"{data.get('location')}, status {data.get('status')}")
+    else:
+        summary = (result or "")[:400]
+    return summary
 
 
 def course_codes(text: str) -> set[str]:

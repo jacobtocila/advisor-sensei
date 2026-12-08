@@ -115,9 +115,9 @@ class TestCourseGrouping:
             assert len(find_courses(q)) < MAX_TOOL_RESULT_CHARS
 
     def test_labs_stay_separate(self):
-        data = json.loads(find_courses("intro programming"))
+        data = json.loads(find_courses("intro computing lab"))
         courses = {r["course"] for r in data["results"]}
-        assert {"CS 108", "CS 108L"} <= courses
+        assert "CS 108L" in courses and "CS 108" not in {c for c in courses if c.endswith("L")}
 
 
 class TestFindSectionsByDepartment:

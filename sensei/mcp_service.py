@@ -1,6 +1,7 @@
 # uv run mcp dev mcp_service.py
 
 import json
+import math
 import sys
 
 from sensei.paths import DATA_FILE
@@ -33,9 +34,6 @@ def load_sections():
         print("Warning: AY25FA25_Sections.json not found. Tools will return empty results.", file=sys.stderr)
         course_sections = []
 
-# Load sections on startup
-load_sections()
-
 def normalize_text(text: str) -> str:
     """Lowercase and strip punctuation for matching"""
     if not text:
@@ -43,6 +41,97 @@ def normalize_text(text: str) -> str:
     text = text.lower()
     text = re.sub(r'[^a-z0-9\s]', ' ', text)
     return text
+
+# ---- Search index ------------------------------------------------------------
+# Word-overlap search, improved three ways:
+#   1. stems:    "coding"/"codes" -> "cod", "courses" -> "cours" (same on both sides)
+#   2. IDF:      rare words ("robotics") count more than common ones ("learning")
+#   3. synonyms: student words the catalog doesn't use ("coding") add catalog words
+# Still keyword search; v3's hybrid (embedding) search will replace the matching.
+
+_FILLER = set("""a an and are as at be by for from how i in into is it of on or the to with
+what which who want class classes course courses about""".split())
+
+SYNONYMS = {
+    "code": ["programming", "computing", "software"], "coding": ["programming", "computing", "software"],
+    "coder": ["programming"], "programmer": ["programming"], "program": ["programming"],
+    "ai": ["artificial", "intelligence"], "artificial": ["ai"], "intelligence": ["ai"],
+    "ml": ["machine", "learning", "data", "predictive"],
+    "robot": ["robotics", "engineering"], "robotics": ["engineering", "mechanical"],
+    "beginner": ["introduction", "introductory"], "beginners": ["introduction", "introductory"],
+    "intro": ["introduction", "introductory"], "basics": ["introduction", "fundamentals"],
+    "web": ["internet", "website"], "website": ["web"], "app": ["software", "programming"],
+    "stats": ["statistics"], "econ": ["economics"], "psych": ["psychology"],
+    "bio": ["biology"], "chem": ["chemistry"], "comp": ["computer"],
+}
+
+
+def stem(word: str) -> str:
+    """Tiny suffix stripper; consistent on both sides is all that matters."""
+    for suf in ("ings", "ing", "ies", "ed", "es", "s"):
+        if word.endswith(suf) and len(word) - len(suf) >= 3:
+            word = word[: -len(suf)] + ("y" if suf == "ies" else "")
+            break
+    return word   # note: no double-consonant rule; it merged "programming" into "program"
+
+
+def tokens(text: str) -> set[str]:
+    return {stem(w) for w in normalize_text(text).split() if w not in _FILLER}
+
+
+PHRASE_SYNONYMS = {
+    "machine learning": ["data", "predictive", "analytics", "ai"],
+    "artificial intelligence": ["ai"],
+    "computer science": ["computing", "programming"],
+    "data science": ["data", "analytics"],
+}
+SYNONYM_WEIGHT = 0.5   # synonyms help recall but must not outrank the student's own words
+# Level words say *how hard*, not *what about*. They nudge ranking but never drive it,
+# or "intro programming" matches "Intro to American Lit".
+LEVEL_WORDS = {stem(w) for w in """intro introduction introductory beginner beginners basic basics
+fundamental fundamentals elementary general survey advanced""".split()}
+LEVEL_WEIGHT = 0.3
+TITLE_BONUS = 1.5      # a match in the course title beats one buried in the description
+
+
+def query_tokens_for(query: str) -> tuple[set[str], set[str]]:
+    """(the student's own stemmed words, extra synonym stems)."""
+    text = normalize_text(query)
+    raw = [w for w in text.split() if w not in _FILLER]
+    extra = []
+    for w in raw:
+        extra += SYNONYMS.get(w, [])
+    for phrase, words in PHRASE_SYNONYMS.items():
+        if phrase in text:
+            extra += words
+    own = {stem(w) for w in raw}
+    return own, {stem(w) for w in extra} - own
+
+
+section_tokens: list[set[str]] = []
+title_tokens: list[set[str]] = []
+idf: dict[str, float] = {}
+
+
+def build_index():
+    """Precompute token sets and IDF weights once, not on every search."""
+    global section_tokens, title_tokens, idf
+    section_tokens = [tokens(" ".join([
+        s.get("SectionTitle", ""), s.get("CourseDescription", ""),
+        s.get("SectionSubject", ""), s.get("PublicNotes") or "",
+    ])) for s in course_sections]
+    title_tokens = [tokens(s.get("SectionTitle", "")) for s in course_sections]
+    n = max(len(section_tokens), 1)
+    df: dict[str, int] = {}
+    for toks in section_tokens:
+        for t in toks:
+            df[t] = df.get(t, 0) + 1
+    idf = {t: math.log(1 + n / c) for t, c in df.items()}
+
+
+# Load sections and index them on startup
+load_sections()
+build_index()
 
 def section_summary(section: dict) -> dict:
     """Compact per-section info a student cares about: when, seats, who."""
@@ -80,23 +169,25 @@ def find_courses(query: str) -> str:
     if not query.strip():
         return json.dumps({"error": "Query cannot be empty", "results": []})
     
-    query_tokens = set(normalize_text(query).split())
+    own, extra = query_tokens_for(query)
+    if not own:
+        return json.dumps({"query": query, "total_courses": 0, "results": [],
+                           "hint": "Query had no searchable words. Use topic words."})
+    # Unknown words get a small weight instead of zero so the math never divides by 0.
+    def base(t):
+        return idf.get(t, 0.5) * (LEVEL_WEIGHT if t in LEVEL_WORDS else 1.0)
+    weight = {t: base(t) for t in own}
+    weight.update({t: SYNONYM_WEIGHT * base(t) for t in extra})
+    total_weight = sum(base(t) for t in own)   # perfect match on own words ~ 1.0
+    q = own | extra
     by_course: dict[str, dict] = {}
-    
-    for section in course_sections:
-        # Build searchable text from multiple fields
-        searchable_text = " ".join([
-            section.get("SectionTitle", ""),
-            section.get("CourseDescription", ""),
-            section.get("SectionSubject", ""),
-            section.get("PublicNotes", ""),
-        ])
-        
-        text_tokens = set(normalize_text(searchable_text).split())
-        overlap = query_tokens & text_tokens
-        
+
+    for section, text_tokens, title in zip(course_sections, section_tokens, title_tokens):
+        overlap = q & text_tokens
+
         if len(overlap) > 0:
-            score = len(overlap) / len(query_tokens)
+            raw_score = sum(weight[t] * (TITLE_BONUS if t in title else 1.0) for t in overlap)
+            score = round(raw_score / total_weight, 3)
             name = section.get("SectionName", "")
             course = course_code(name)
             if course in by_course:
@@ -118,11 +209,15 @@ def find_courses(query: str) -> str:
 
     results = sorted(by_course.values(), key=lambda x: x["score"], reverse=True)
 
-    return json.dumps({
+    out = {
         "query": query,
         "total_courses": len(results),
         "results": results[:MAX_SEARCH_RESULTS]
-    })
+    }
+    if not results:
+        out["hint"] = ("No matches. Search again yourself with different or broader words "
+                       "(a subject name like 'computer science' often works).")
+    return json.dumps(out)
 
 @mcp.tool()
 def find_sections_by_department(department: str) -> str:

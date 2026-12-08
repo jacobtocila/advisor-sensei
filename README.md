@@ -40,6 +40,14 @@ uv run python -m scripts.performance_measurement   # benchmark the tools
 uv run python -m scripts.analyze_conversations     # report on logged sessions
 ```
 
+## Search
+
+`find_courses` is still keyword search, with three upgrades: word stems (coding/code, courses/course), IDF weighting so rare words like *robotics* outweigh common ones like *learning*, and server-side synonyms (coding → programming, AI ↔ artificial intelligence) at half weight. Level words (intro, beginner) only nudge the ranking. Matches in a course title get a 1.5× bonus. Hybrid (embedding) search is planned for v3.
+
+## Memory
+
+Each past turn keeps a compact record of its tool calls and results (e.g. *Found 12 courses. Top: CS 108 Introduction to Computing (sections A, B); ...*), not just the final text. That lets the model resolve "that one," and stops it from learning, from its own transcript, to answer without searching. The last 4 turns are sent.
+
 ## How tool calling works
 
 1. On startup the agent asks the MCP server for its tools (`list_tools`). Each tool's JSON Schema comes from the Python type hints and docstring, so **the docstrings are the model's instructions**.
@@ -59,6 +67,7 @@ uv run python -m scripts.analyze_conversations     # report on logged sessions
 | Grounding check | Every course code in a reply must have appeared in a tool result this session; otherwise the reply is blocked, the model is told which courses failed and retries once, then a safe fallback |
 | Thinking leaks | Reasoning that leaks into replies is stripped (kept in the audit log) |
 | Text tool calls | A call the model prints as text (`find_courses("art")`, `find_courses "art"`, `<tool_call>` JSON) is parsed (offered tools only, plain values only) and run for real; any reply mentioning a tool name is blocked |
+| Unsearched claims | "I couldn't find any..." or "try searching for..." is blocked unless a search actually ran this turn |
 | Forced search | If the model still won't search after a correction, the agent runs `find_courses` itself on the student's content words (plus a small synonym map) and makes the model answer from those results |
 
 ### Audit log
