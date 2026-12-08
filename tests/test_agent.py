@@ -11,7 +11,7 @@ import json
 import pytest
 
 from sensei import agent as agent_mod
-from sensei.agent import SenseiAgent, split_thinking
+from sensei.agent import SenseiAgent, course_codes, split_thinking
 from sensei.audit import AuditLog
 from sensei.mcp_service import mcp
 from sensei.tools import ToolValidationError, mcp_tool_to_ollama, parse_arguments, validate_arguments
@@ -229,7 +229,8 @@ class TestGuardrails:
         assert "SENSEI VANISH" not in agent_mod.SYSTEM_PROMPT  # app says it at exit only
 
     def test_farewell_stripped_from_normal_replies(self, mcp_tools):
-        agent, _, _ = make(mcp_tools, say("Try CS 108.\n\nSENSEI VANISH!"))
+        agent, _, _ = make(mcp_tools, use(call("find_courses", query="programming")),
+                           say("Try CS 108.\n\nSENSEI VANISH!"))
         assert run(agent, "code?").text == "Try CS 108."
 
     def test_no_think_switch_when_thinking_off(self, mcp_tools):
@@ -237,6 +238,82 @@ class TestGuardrails:
         on = SenseiAgent(FakeLLM(), mcp_tools, FakeTools(), think=True)
         assert off.system_prompt.endswith("/no_think")
         assert "/no_think" not in on.system_prompt
+
+
+# ---- grounding: no course names that didn't come from a tool -----------------
+class RealishTools(FakeTools):
+    """Returns course JSON like the real server: CS 108 and CS 300 only."""
+
+    async def __call__(self, name, args):
+        self.calls.append((name, args))
+        return json.dumps({"results": [
+            {"course": "CS 108", "title": "Introduction to Computing",
+             "sections": [{"section": "CS 108-A"}, {"section": "CS 108-B"}],
+             "description": "Intro to programming."},
+            {"course": "CS 300", "title": "Special Topics: Human-Centered AI",
+             "sections": [{"section": "CS 300-A"}], "description": "AI and people."}]})
+
+
+def make_real(mcp_tools, *replies, audit=None):
+    llm, tools = FakeLLM(*replies), RealishTools()
+    return SenseiAgent(llm, mcp_tools, tools, audit=audit), llm, tools
+
+
+class TestGrounding:
+    def test_course_code_extraction(self):
+        text = "Try CS 108-A, BIOL 141L, or CS108. Meets MWF 11:00 AM, Fall 2025."
+        assert course_codes(text) == {"CS 108", "BIOL 141L"}
+
+    def test_grounded_reply_passes(self, mcp_tools):
+        agent, llm, _ = make_real(mcp_tools, use(call("find_courses", query="ai")),
+                                  say("Take CS 300-A: Human-Centered AI."))
+        r = run(agent, "AI and people?")
+        assert r.text == "Take CS 300-A: Human-Centered AI." and len(llm.requests) == 2
+
+    def test_the_soc_202_bug(self, mcp_tools, tmp_path):
+        """Real failure from 2026-12-08: model skipped the tool and invented SOC 202 / CS 305."""
+        audit = AuditLog(session_id="soc", path=tmp_path / "a.jsonl")
+        agent, llm, tools = make_real(
+            mcp_tools,
+            say("Take SOC 202: AI and Society. Avoid CS 305 (full)."),  # invented, no tool call
+            use(call("find_courses", query="artificial intelligence society")),
+            say("CS 300: Special Topics: Human-Centered AI fits you."),
+            audit=audit)
+        r = run(agent, "AI and its impact on communities?")
+        assert "SOC 202" not in r.text and "CS 305" not in r.text
+        assert r.text.startswith("CS 300")
+        assert tools.calls == [("find_courses", {"query": "artificial intelligence society"})]
+        correction = llm.requests[1]["messages"][-1]
+        assert correction["role"] == "system" and "CS 305, SOC 202" in correction["content"]
+        assert llm.requests[1]["tools"]                     # retry may search
+        events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
+        g = [e for e in events if e["event"] == "grounding"]
+        assert g[0]["ungrounded"] == ["CS 305", "SOC 202"] and g[1]["passed"]
+
+    def test_persistent_hallucination_gets_fallback(self, mcp_tools):
+        agent, _, _ = make_real(mcp_tools, say("Take SOC 202."), say("Really, SOC 202."))
+        r = run(agent, "AI?")
+        assert "SOC 202" not in r.text and "could not confirm" in r.text
+
+    def test_courses_from_earlier_turns_stay_grounded(self, mcp_tools):
+        agent, llm, _ = make_real(mcp_tools, use(call("find_courses", query="code")),
+                                  say("CS 108 is the start."),
+                                  say("Yes, CS 108-B is in the afternoon."))
+        run(agent, "coding?")
+        r = run(agent, "is there an afternoon one?")
+        assert r.text.startswith("Yes, CS 108-B") and len(llm.requests) == 3
+
+    def test_courses_in_descriptions_count(self, mcp_tools):
+        """'A continuation of CS 108, CS 106, or CS 104' makes CS 104 a real, citable course."""
+        agent, _, _ = make(mcp_tools, use(call("find_courses", query="data structures")),
+                           say("CS 108-A comes first."))
+        r = run(agent, "data structures?")   # FakeTools result text contains "CS 108-A"
+        assert r.text == "CS 108-A comes first."
+
+    def test_reply_without_courses_needs_no_tool(self, mcp_tools):
+        agent, llm, _ = make(mcp_tools, say("What subject calls to you?"))
+        assert run(agent, "hi").text == "What subject calls to you?"
+        assert len(llm.requests) == 1
 
 
 # ---- thinking leaks ----------------------------------------------------------
@@ -286,7 +363,7 @@ class TestAuditLog:
         events = [json.loads(l) for l in (tmp_path / "audit.jsonl").read_text().splitlines()]
         kinds = [e["event"] for e in events]
         assert kinds == ["user_message", "model_reply", "tool_call", "tool_call",
-                         "model_reply", "assistant_message"]
+                         "model_reply", "grounding", "assistant_message"]
         assert all(e["session_id"] == "t1" and e["turn"] == 1 for e in events)
         ok, blocked = events[2], events[3]
         assert ok["tool"] == "find_courses" and ok["args"] == {"query": "art"}

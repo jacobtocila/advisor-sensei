@@ -32,6 +32,10 @@ MAX_MODEL_STEPS_PER_TURN = 6     # model calls per turn (tool rounds + final ans
 MAX_USER_MESSAGE_CHARS = 1000    # reject pasted essays / prompt-stuffing
 MAX_TOOL_RESULT_CHARS = 12000    # worst-case search is ~10K chars (~2.5K tokens)
 MAX_HISTORY_MESSAGES = 12        # past user/assistant messages sent each turn
+MAX_GROUNDING_RETRIES = 1        # chances to fix a reply that names unverified courses
+
+# Course codes like "CS 108", "BIOL 141L", "CS 108-A" (section suffix ignored)
+COURSE_CODE = re.compile(r"\b([A-Z]{2,5}) ?(\d{3}[A-Z]?)(?:-[A-Z0-9]+)?\b")
 
 SYSTEM_PROMPT = """You are Sensei, the course advisor for Calvin University students. You are calm, \
 patient, and wise, like an old martial-arts master. Call the student "young grasshopper" now and \
@@ -41,7 +45,9 @@ You have tools that search the real Fall 2025 Calvin course catalog.
 
 Rules:
 - Recommend only courses that a tool returned in this conversation. Never invent a course, \
-section, title, time, or instructor.
+section, title, time, or instructor. Never imagine or simulate what a search would return.
+- Every new topic needs a new search, including follow-up questions. If you have not searched \
+for it yet, call find_courses before naming any course.
 - Write a course as its course code and exact title from the tool, then its sections, e.g. \
 "CS 108: Introduction to Computing (sections A and B)". Sections of one course are the same class \
 at different times, so never list them as separate courses.
@@ -101,6 +107,9 @@ class SenseiAgent:
         # Allowlist: the only tools the model may call, with their schemas
         self.schemas = {t["function"]["name"]: t["function"]["parameters"] for t in self.ollama_tools}
         self.history: list[dict] = []   # finished user/assistant exchanges only
+        # Every course code that appeared in any tool result this session. A reply may
+        # only name courses in this set: that's the grounding guardrail.
+        self.grounded: set[str] = set()
 
     # ---- public ------------------------------------------------------------
     async def respond(self, user_message: str) -> TurnResult:
@@ -123,6 +132,7 @@ class SenseiAgent:
         seen: dict[str, str] = {}   # (tool+args) -> result, for duplicate calls
         text = ""
         step = 0
+        grounding_retries = 0
 
         while step < MAX_MODEL_STEPS_PER_TURN:
             step += 1
@@ -154,6 +164,31 @@ class SenseiAgent:
             if not calls:
                 # The farewell belongs to the app at the very end, never mid-conversation
                 text = visible.replace(FAREWELL, "").strip()
+                # Guardrail: every course named must have come from a tool result
+                mentioned = course_codes(text)
+                ungrounded = sorted(mentioned - self.grounded)
+                self.audit.event("grounding", step=step, mentioned=sorted(mentioned),
+                                 ungrounded=ungrounded, passed=not ungrounded)
+                if not ungrounded:
+                    break
+                if grounding_retries < MAX_GROUNDING_RETRIES and step < MAX_MODEL_STEPS_PER_TURN:
+                    grounding_retries += 1
+                    self.audit.event("guardrail", rule="grounding", detail=", ".join(ungrounded),
+                                     action="reply blocked; model asked to search and retry")
+                    messages.append({"role": "assistant", "content": text})
+                    messages.append({"role": "system", "content":
+                        f"Your reply named {', '.join(ungrounded)}, but no tool returned "
+                        f"{'that course' if len(ungrounded) == 1 else 'those courses'}, so "
+                        f"{'it' if len(ungrounded) == 1 else 'they'} may not exist. Call "
+                        "find_courses now with short keywords for the student's request, then "
+                        "answer using only courses from the results. If nothing fits, say so."})
+                    text = ""
+                    continue
+                self.audit.event("guardrail", rule="grounding", detail=", ".join(ungrounded),
+                                 action="reply replaced with fallback")
+                text = ("Forgive me, young grasshopper. I could not confirm those courses in "
+                        "the Calvin catalog, so I will not guess. Tell me a little more about "
+                        "what you want to study and I will search again.")
                 break
 
             messages.append({"role": "assistant", "content": visible, "tool_calls": calls})
@@ -224,8 +259,15 @@ class SenseiAgent:
         if len(result) > MAX_TOOL_RESULT_CHARS:
             result = result[:MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
         seen[key] = result
+        if status == "ok":
+            self.grounded |= course_codes(result)
         log(status, args, result, latency, error)
         return name, result
+
+
+def course_codes(text: str) -> set[str]:
+    """All course codes in a piece of text, normalized: 'CS 108-A' / 'CS108' -> 'CS 108'."""
+    return {f"{m.group(1)} {m.group(2)}" for m in COURSE_CODE.finditer(text or "")}
 
 
 _THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.S)

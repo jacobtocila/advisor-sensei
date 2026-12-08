@@ -2,7 +2,7 @@
 
 A conversational course advisor for Calvin University. A Python **MCP server** exposes search tools over the real Fall 2025 catalog (723 undergraduate sections), and a locally hosted LLM (Ollama, `qwen3:4b`) decides which tools to call and turns the results into recommendations. Everything runs on your own machine.
 
-> **Status:** v2.2 — model-driven tool calling with guardrails and an audit log. Still to come in v3: golden-set evaluation, hybrid retrieval, grounding checks, session memory.
+> **Status:** v2.2 — model-driven tool calling with guardrails and an audit log. Still to come in v3: golden-set evaluation, hybrid retrieval, session memory.
 
 ## Layout
 
@@ -56,7 +56,8 @@ uv run python -m scripts.analyze_conversations     # report on logged sessions
 | Tool budget | Max 5 tool calls per turn, then the model must answer |
 | Error capture | A failing tool becomes an error message the model can recover from |
 | Size caps | Tool results capped at 12,000 chars; user messages at 1,000 |
-| Grounding prompt | Model may only recommend courses a tool returned |
+| Grounding check | Every course code in a reply must have appeared in a tool result this session; otherwise the reply is blocked, the model is told which courses failed and retries once, then a safe fallback |
+| Thinking leaks | Reasoning that leaks into replies is stripped (kept in the audit log) |
 
 ### Audit log
 
