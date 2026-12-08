@@ -21,8 +21,9 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Protocol
 
 from sensei.audit import AuditLog, NullAudit
-from sensei.tools import (ToolValidationError, mcp_tool_to_ollama, mentions_tool_syntax,
-                          parse_arguments, parse_text_tool_calls, validate_arguments)
+from sensei.tools import (ToolValidationError, keyword_query, mcp_tool_to_ollama,
+                          mentions_tool_syntax, parse_arguments, parse_text_tool_calls,
+                          validate_arguments)
 
 DEFAULT_MODEL = "qwen3:4b-instruct-2507-q4_K_M"  # non-thinking: ~5x faster replies
 FAREWELL = "SENSEI VANISH!"
@@ -54,7 +55,7 @@ for it yet, call find_courses before naming any course.
 at different times, so never list them as separate courses.
 - If the student's request is clear enough to search, search right away. If it is too vague, \
 ask one short question first.
-- Search with short topic keywords ("biology evolution"), not the student's whole sentence.
+- Search with the key topic words from the student's request, not their whole sentence.
 - If a search finds nothing useful, say so and suggest different keywords. Do not guess.
 - Recommend 2-4 courses at most. For each, give one or two sentences from its description on \
 what it covers and who it suits. When courses look alike, explain how they differ.
@@ -133,14 +134,16 @@ class SenseiAgent:
         text = ""
         step = 0
         grounding_retries = 0
+        forced_search_done = False
+        force_answer = False       # set after a forced search: model must answer, no tools
 
         while step < MAX_MODEL_STEPS_PER_TURN:
             step += 1
             # Offer tools until the per-turn tool budget is spent, then force an answer.
             budget_left = len(records) < MAX_TOOL_CALLS_PER_TURN
             last_step = step == MAX_MODEL_STEPS_PER_TURN
-            offer_tools = budget_left and not last_step
-            if not offer_tools and step > 1:
+            offer_tools = budget_left and not last_step and not force_answer
+            if not offer_tools and step > 1 and not force_answer:
                 self.audit.event("guardrail", rule="tool_budget",
                                  detail=f"{len(records)} tool calls, step {step}",
                                  action="tools withheld; model must answer")
@@ -172,40 +175,55 @@ class SenseiAgent:
                 # The farewell belongs to the app at the very end, never mid-conversation
                 text = visible.replace(FAREWELL, "").strip()
                 # Guardrail: raw tool syntax must never reach the student
+                problem = None
                 if mentions_tool_syntax(text, self.schemas):
+                    problem = "tool_syntax"
                     self.audit.event("guardrail", rule="tool_syntax_in_reply", detail=text[:200],
-                                     action="reply blocked; model asked to answer in plain words")
-                    if step < MAX_MODEL_STEPS_PER_TURN:
-                        messages.append({"role": "assistant", "content": text})
-                        messages.append({"role": "system", "content":
-                            "Do not write tool calls as text. Use the tool-calling interface, or "
-                            "answer the student in plain words."})
-                        text = ""
-                        continue
-                    text = ""
+                                     action="reply blocked")
+                else:
+                    # Guardrail: every course named must have come from a tool result
+                    mentioned = course_codes(text)
+                    ungrounded = sorted(mentioned - self.grounded)
+                    self.audit.event("grounding", step=step, mentioned=sorted(mentioned),
+                                     ungrounded=ungrounded, passed=not ungrounded)
+                    if ungrounded:
+                        problem = "ungrounded"
+                        self.audit.event("guardrail", rule="grounding",
+                                         detail=", ".join(ungrounded), action="reply blocked")
+                if problem is None:
                     break
-                # Guardrail: every course named must have come from a tool result
-                mentioned = course_codes(text)
-                ungrounded = sorted(mentioned - self.grounded)
-                self.audit.event("grounding", step=step, mentioned=sorted(mentioned),
-                                 ungrounded=ungrounded, passed=not ungrounded)
-                if not ungrounded:
-                    break
-                if grounding_retries < MAX_GROUNDING_RETRIES and step < MAX_MODEL_STEPS_PER_TURN:
+
+                messages.append({"role": "assistant", "content": text})
+                text = ""
+                room = step < MAX_MODEL_STEPS_PER_TURN - 1
+                # 1st recovery: tell the model what went wrong, let it search
+                if grounding_retries < MAX_GROUNDING_RETRIES and room:
                     grounding_retries += 1
-                    self.audit.event("guardrail", rule="grounding", detail=", ".join(ungrounded),
-                                     action="reply blocked; model asked to search and retry")
-                    messages.append({"role": "assistant", "content": text})
-                    messages.append({"role": "system", "content":
-                        f"Your reply named {', '.join(ungrounded)}, but no tool returned "
-                        f"{'that course' if len(ungrounded) == 1 else 'those courses'}, so "
-                        f"{'it' if len(ungrounded) == 1 else 'they'} may not exist. Call "
-                        "find_courses now with short keywords for the student's request, then "
-                        "answer using only courses from the results. If nothing fits, say so."})
-                    text = ""
+                    if problem == "ungrounded":
+                        what = (f"Your reply named {', '.join(ungrounded)}, which no search "
+                                "returned, so they may not exist.")
+                    else:
+                        what = "Your reply contained tool syntax, which the student must never see."
+                    messages.append({"role": "system", "content": what + (
+                        " Use the search tool through the tool-calling interface (not as text) "
+                        "to look up the student's request, then answer using only courses from "
+                        "the results.")})
                     continue
-                self.audit.event("guardrail", rule="grounding", detail=", ".join(ungrounded),
-                                 action="reply replaced with fallback")
+                # 2nd recovery: run the search ourselves, then make the model answer from it
+                if not forced_search_done and "find_courses" in self.schemas and room:
+                    forced_search_done = force_answer = True
+                    query = keyword_query(user_message) or user_message[:100]
+                    self.audit.event("guardrail", rule="forced_search", detail=query,
+                                     action="agent ran find_courses itself")
+                    forced = {"function": {"name": "find_courses", "arguments": {"query": query}}}
+                    messages.append({"role": "assistant", "content": "", "tool_calls": [forced]})
+                    name, result = await self._run_call(forced, step, records, seen)
+                    messages.append({"role": "tool", "tool_name": name, "content": result})
+                    messages.append({"role": "system", "content":
+                        "Answer the student now in plain words, recommending only courses from "
+                        "these search results. If none fit, say so."})
+                    continue
+                self.audit.event("guardrail", rule=problem, action="reply replaced with fallback")
                 text = ("Forgive me, young grasshopper. I could not confirm those courses in "
                         "the Calvin catalog, so I will not guess. Tell me a little more about "
                         "what you want to study and I will search again.")

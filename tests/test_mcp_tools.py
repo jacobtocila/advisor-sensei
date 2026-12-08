@@ -278,3 +278,20 @@ class TestPerformance:
 
 # Run tests with: uv run pytest test_mcp_tools.py -v
 # Run with print output: uv run pytest test_mcp_tools.py -v -s
+
+
+class TestForcedSearchQuery:
+    """The agent's last-resort search must find sensible courses on the real catalog."""
+
+    def test_ai_society_question_finds_cs300(self):
+        from sensei.tools import keyword_query
+        msg = ("What if I'm more experienced with computer programming and want to write code "
+               "using artificial intelligence and learn how it impacts society and communities?")
+        data = json.loads(find_courses(keyword_query(msg)))
+        assert "CS 300" in [r["course"] for r in data["results"]]
+
+    def test_beginner_coding_question_finds_cs108(self):
+        from sensei.tools import keyword_query
+        data = json.loads(find_courses(keyword_query(
+            "I'm interested in learning how to code. What classes can I take as a beginner?")))
+        assert "CS 108" in [r["course"] for r in data["results"]]

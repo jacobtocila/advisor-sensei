@@ -58,7 +58,8 @@ uv run python -m scripts.analyze_conversations     # report on logged sessions
 | Size caps | Tool results capped at 12,000 chars; user messages at 1,000 |
 | Grounding check | Every course code in a reply must have appeared in a tool result this session; otherwise the reply is blocked, the model is told which courses failed and retries once, then a safe fallback |
 | Thinking leaks | Reasoning that leaks into replies is stripped (kept in the audit log) |
-| Text tool calls | A call the model prints as text (`find_courses("art")`) is parsed (literals only, offered tools only) and run for real; any raw tool syntax left in a reply is blocked |
+| Text tool calls | A call the model prints as text (`find_courses("art")`, `find_courses "art"`, `<tool_call>` JSON) is parsed (offered tools only, plain values only) and run for real; any reply mentioning a tool name is blocked |
+| Forced search | If the model still won't search after a correction, the agent runs `find_courses` itself on the student's content words (plus a small synonym map) and makes the model answer from those results |
 
 ### Audit log
 

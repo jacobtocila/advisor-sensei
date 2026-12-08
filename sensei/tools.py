@@ -157,6 +157,19 @@ def _from_python_call(line: str, schemas: dict) -> dict | None:
     return _call(name, args)
 
 
+def _from_bare(line: str, schemas: dict) -> dict | None:
+    """Parse `tool "x"`, `tool: x`, `tool x` for single-parameter tools."""
+    m = re.match(r"^\s*([a-z_]+)\b\s*[:(]?\s*(.*?)\s*\)?\s*$", line, re.S)
+    if not m or m.group(1) not in schemas:
+        return None
+    params = list(schemas[m.group(1)].get("properties", {}))
+    value = m.group(2).strip().strip("\"'`").strip()
+    # anything code-like (calls, assignments) is refused; only plain words pass
+    if len(params) != 1 or not value or any(ch in value for ch in "=()[]{};"):
+        return None
+    return _call(m.group(1), {params[0]: value})
+
+
 def parse_text_tool_calls(text: str, schemas: dict) -> list[dict]:
     """Return tool calls written as text, or [] if the text is a normal reply.
 
@@ -176,11 +189,50 @@ def parse_text_tool_calls(text: str, schemas: dict) -> list[dict]:
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if lines and lines[0].strip().lower() in {"python", "json", "tool_code"}:
         lines = lines[1:]   # leftover code-fence language tag
-    calls = [_from_python_call(ln, schemas) for ln in lines]
+    calls = [_from_python_call(ln, schemas) or _from_bare(ln, schemas) for ln in lines]
     return calls if calls and all(calls) else []
 
 
 def mentions_tool_syntax(text: str, schemas: dict) -> bool:
-    """True if a reply contains raw tool syntax a student should never see."""
-    return any(re.search(rf"\b{re.escape(n)}\s*\(", text or "") for n in schemas) or \
-        "<tool_call>" in (text or "")
+    """True if a reply mentions a tool by name or contains tool markup.
+
+    Tool names like find_courses never appear in normal speech, so any mention
+    means the model is leaking its plumbing to the student.
+    """
+    text = text or ""
+    return any(re.search(rf"\b{re.escape(n)}\b", text) for n in schemas) or "<tool_call>" in text
+
+
+_STOPWORDS = set("""a an and are as at be but by can class classes course courses do does for from
+have how i i'm if in into is it its me more my of on or should so some take than that the their
+them then there these they this to too use using want was what when where which who why will with
+would you your about also any just like learn learning get know need take want write experienced
+interested really much many help find show tell""".split())
+
+
+# Tiny synonym map for the exact-word catalog search. A stopgap until hybrid
+# (embedding) search lands; the eval set will show what it's missing.
+_SYNONYMS = {
+    "code": ["programming", "computing"], "coding": ["programming", "computing"],
+    "coder": ["programming"], "programmer": ["programming"],
+    "ai": ["artificial", "intelligence"], "artificial": ["ai"],
+    "beginner": ["introduction"], "beginners": ["introduction"], "intro": ["introduction"],
+}
+
+
+def keyword_query(message: str, limit: int = 12) -> str:
+    """Content words from a student's message, for the forced-search fallback.
+
+    Keeps all of them (up to a limit): the catalog search ranks by how many
+    words match, so more real terms beat a too-short query.
+    """
+    words = re.findall(r"[a-z][a-z'-]*", (message or "").lower())
+    seen, out = set(), []
+    for w in words:
+        if w in _STOPWORDS or (len(w) <= 2 and w != "ai"):
+            continue
+        for term in [w, *_SYNONYMS.get(w, [])]:
+            if term not in seen:
+                seen.add(term)
+                out.append(term)
+    return " ".join(out[:limit])

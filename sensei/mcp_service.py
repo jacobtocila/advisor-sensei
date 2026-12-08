@@ -68,8 +68,9 @@ def course_code(section_name: str) -> str:
 def find_courses(query: str) -> str:
     """
     Search the Calvin University Fall 2025 catalog by topic. Use this first whenever
-    the student describes an interest, goal, or subject. Pass 1-4 short topic keywords,
-    not a full sentence (good: "programming introduction", bad: "I want to learn to code").
+    the student describes an interest, goal, or subject. Pass the key topic words from
+    the student's request, not a full sentence (good: "biology evolution genetics",
+    bad: "I want to learn about how living things change").
     Returns up to 8 courses ranked by keyword match, each with its full catalog
     description and every section's days/times, open seats, and instructor.
     Sections of one course (CS 108-A, CS 108-B) are the same class at different times.

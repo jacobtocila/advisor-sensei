@@ -285,8 +285,23 @@ class TestGrounding:
         g = [e for e in events if e["event"] == "grounding"]
         assert g[0]["ungrounded"] == ["CS 305", "SOC 202"] and g[1]["passed"]
 
-    def test_persistent_hallucination_gets_fallback(self, mcp_tools):
-        agent, _, _ = make_real(mcp_tools, say("Take SOC 202."), say("Really, SOC 202."))
+    def test_stubborn_model_gets_forced_search(self, mcp_tools, tmp_path):
+        """Model invents twice and never searches: the agent searches for it."""
+        audit = AuditLog(session_id="force", path=tmp_path / "a.jsonl")
+        agent, llm, tools = make_real(
+            mcp_tools, say("Take SOC 202."), say("Really, SOC 202."),
+            say("CS 300: Special Topics: Human-Centered AI is your path."), audit=audit)
+        r = run(agent, "I want to study artificial intelligence and its impact on society")
+        assert tools.calls == [("find_courses",
+                                {"query": "study artificial ai intelligence impact society"})]
+        assert r.text.startswith("CS 300")
+        assert llm.requests[-1]["tools"] is None            # must answer, no more tools
+        events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
+        assert any(e["event"] == "guardrail" and e["rule"] == "forced_search" for e in events)
+
+    def test_hallucination_after_forced_search_gets_fallback(self, mcp_tools):
+        agent, _, _ = make_real(mcp_tools, say("Take SOC 202."), say("SOC 202!"),
+                                say("Still SOC 202."))
         r = run(agent, "AI?")
         assert "SOC 202" not in r.text and "could not confirm" in r.text
 
@@ -325,6 +340,9 @@ class TestTextToolCalls:
         ('<tool_call>{"name": "find_courses", "arguments": {"query": "art"}}</tool_call>',
          {"query": "art"}),
         ('{"name": "find_courses", "arguments": {"query": "art"}}', {"query": "art"}),
+        ('find_courses "artificial intelligence society"',      # real 2026-12-08 reply
+         {"query": "artificial intelligence society"}),
+        ("find_courses: art history", {"query": "art history"}),
     ])
     def test_formats_recognized(self, text, expected):
         calls = parse_text_tool_calls(text, SCHEMAS)
@@ -350,6 +368,26 @@ class TestTextToolCalls:
         assert r.text.startswith("CS 108") and "find_courses" not in r.text
         events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
         assert any(e["event"] == "guardrail" and e["rule"] == "text_tool_call" for e in events)
+
+    def test_the_no_parens_bug(self, mcp_tools):
+        """Real failure: retry reply 'find_courses "..."' (no parentheses) reached the student."""
+        agent, _, tools = make_real(mcp_tools, say("CS 380: AI and Society is great."),
+                                    say('find_courses "artificial intelligence society"'),
+                                    say("CS 300: Special Topics: Human-Centered AI fits."))
+        r = run(agent, "AI and society?")
+        assert tools.calls == [("find_courses", {"query": "artificial intelligence society"})]
+        assert r.text.startswith("CS 300") and "find_courses" not in r.text
+
+    def test_any_tool_name_in_reply_is_blocked(self, mcp_tools):
+        agent, _, _ = make(mcp_tools, say("I will now use find_courses for you, grasshopper."),
+                           say("What subject calls to you?"))
+        assert run(agent, "hi").text == "What subject calls to you?"
+
+    def test_retry_message_does_not_invite_text_calls(self, mcp_tools):
+        agent, llm, _ = make_real(mcp_tools, say("Take SOC 202."), say("ok"))
+        run(agent, "AI?")
+        correction = llm.requests[1]["messages"][-1]["content"]
+        assert "tool-calling interface" in correction and "Call find_courses" not in correction
 
     def test_tool_syntax_never_shown_to_student(self, mcp_tools):
         agent, _, _ = make(mcp_tools, say('Let me check: find_courses("art") ok?'),
