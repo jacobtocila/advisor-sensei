@@ -14,7 +14,8 @@ from sensei import agent as agent_mod
 from sensei.agent import SenseiAgent, course_codes, split_thinking
 from sensei.audit import AuditLog
 from sensei.mcp_service import mcp
-from sensei.tools import ToolValidationError, mcp_tool_to_ollama, parse_arguments, validate_arguments
+from sensei.tools import (ToolValidationError, mcp_tool_to_ollama, parse_arguments,
+                          parse_text_tool_calls, validate_arguments)
 
 
 # ---- fakes -----------------------------------------------------------------
@@ -233,12 +234,6 @@ class TestGuardrails:
                            say("Try CS 108.\n\nSENSEI VANISH!"))
         assert run(agent, "code?").text == "Try CS 108."
 
-    def test_no_think_switch_when_thinking_off(self, mcp_tools):
-        off = SenseiAgent(FakeLLM(), mcp_tools, FakeTools())
-        on = SenseiAgent(FakeLLM(), mcp_tools, FakeTools(), think=True)
-        assert off.system_prompt.endswith("/no_think")
-        assert "/no_think" not in on.system_prompt
-
 
 # ---- grounding: no course names that didn't come from a tool -----------------
 class RealishTools(FakeTools):
@@ -314,6 +309,53 @@ class TestGrounding:
         agent, llm, _ = make(mcp_tools, say("What subject calls to you?"))
         assert run(agent, "hi").text == "What subject calls to you?"
         assert len(llm.requests) == 1
+
+
+# ---- tool calls written as text ---------------------------------------------
+SCHEMAS = {"find_courses": SCHEMA,
+           "get_section_details": {"type": "object", "required": ["section_name"],
+                                   "properties": {"section_name": {"type": "string"}}}}
+
+
+class TestTextToolCalls:
+    @pytest.mark.parametrize("text, expected", [
+        ('find_courses("programming introduction")', {"query": "programming introduction"}),
+        ("find_courses(query='art')", {"query": "art"}),
+        ('`find_courses("art")`', {"query": "art"}),
+        ('<tool_call>{"name": "find_courses", "arguments": {"query": "art"}}</tool_call>',
+         {"query": "art"}),
+        ('{"name": "find_courses", "arguments": {"query": "art"}}', {"query": "art"}),
+    ])
+    def test_formats_recognized(self, text, expected):
+        calls = parse_text_tool_calls(text, SCHEMAS)
+        assert calls == [{"function": {"name": "find_courses", "arguments": expected}}]
+
+    @pytest.mark.parametrize("text", [
+        "Young grasshopper, try CS 108.",
+        "I used find_courses to look this up for you.",   # prose, not a call
+        'delete_everything("now")',                       # not an offered tool
+        'find_courses(__import__("os").system("rm -rf /"))',  # non-literal: refused
+    ])
+    def test_normal_or_unsafe_text_ignored(self, text):
+        assert parse_text_tool_calls(text, SCHEMAS) == []
+
+    def test_the_instruct_model_bug(self, mcp_tools, tmp_path):
+        """Real failure from 2026-12-08: qwen3 instruct replied with the call as text."""
+        audit = AuditLog(session_id="txt", path=tmp_path / "a.jsonl")
+        agent, llm, tools = make_real(mcp_tools, say('find_courses("programming introduction")'),
+                                      say("CS 108: Introduction to Computing is your start."),
+                                      audit=audit)
+        r = run(agent, "How do I learn to code?")
+        assert tools.calls == [("find_courses", {"query": "programming introduction"})]
+        assert r.text.startswith("CS 108") and "find_courses" not in r.text
+        events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
+        assert any(e["event"] == "guardrail" and e["rule"] == "text_tool_call" for e in events)
+
+    def test_tool_syntax_never_shown_to_student(self, mcp_tools):
+        agent, _, _ = make(mcp_tools, say('Let me check: find_courses("art") ok?'),
+                           say("What kind of art calls to you?"))
+        r = run(agent, "art")
+        assert r.text == "What kind of art calls to you?"
 
 
 # ---- thinking leaks ----------------------------------------------------------

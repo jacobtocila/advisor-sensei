@@ -101,3 +101,86 @@ def validate_arguments(schema: dict, args: dict) -> dict:
                     f"argument '{key}' is too long ({len(value)} > {MAX_STRING_ARG_CHARS} chars)")
         cleaned[key] = value
     return cleaned
+
+
+# ---- Fallback: tool calls the model wrote as plain text ----------------------
+# Small models sometimes print a call instead of using the tools API, e.g.
+#   find_courses("programming introduction")
+#   <tool_call>{"name": "find_courses", "arguments": {"query": "art"}}</tool_call>
+#   {"name": "find_courses", "arguments": {"query": "art"}}
+# We recognize those (only for tools we offered) and run them for real.
+
+import ast  # noqa: E402
+import re  # noqa: E402
+
+_TOOL_CALL_TAG = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+def _call(name: str, args: dict) -> dict:
+    return {"function": {"name": name, "arguments": args}}
+
+
+def _from_json(blob: str, schemas: dict) -> dict | None:
+    try:
+        obj = json.loads(blob)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(obj, dict) and obj.get("name") in schemas:
+        args = obj.get("arguments", obj.get("parameters", {}))
+        return _call(obj["name"], args if isinstance(args, dict) else {})
+    return None
+
+
+def _from_python_call(line: str, schemas: dict) -> dict | None:
+    """Parse `tool("x")` or `tool(query="x")` safely: only literal arguments allowed."""
+    try:
+        node = ast.parse(line.strip().rstrip(";"), mode="eval").body
+    except SyntaxError:
+        return None
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id in schemas):
+        return None
+    name = node.func.id
+    params = list(schemas[name].get("properties", {}))
+    args = {}
+    try:
+        for i, a in enumerate(node.args):
+            if i >= len(params):
+                return None
+            args[params[i]] = ast.literal_eval(a)
+        for kw in node.keywords:
+            if kw.arg is None:
+                return None
+            args[kw.arg] = ast.literal_eval(kw.value)
+    except ValueError:  # not a literal: refuse rather than evaluate anything
+        return None
+    return _call(name, args)
+
+
+def parse_text_tool_calls(text: str, schemas: dict) -> list[dict]:
+    """Return tool calls written as text, or [] if the text is a normal reply.
+
+    Only fires when the reply is essentially *just* calls, so a sentence that
+    happens to mention a tool name is left alone.
+    """
+    text = (text or "").strip().strip("`").strip()
+    if not text:
+        return []
+    tagged = _TOOL_CALL_TAG.findall(text)
+    if tagged:
+        calls = [c for c in (_from_json(b, schemas) for b in tagged) if c]
+        return calls
+    if text.startswith("{"):
+        c = _from_json(text, schemas)
+        return [c] if c else []
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if lines and lines[0].strip().lower() in {"python", "json", "tool_code"}:
+        lines = lines[1:]   # leftover code-fence language tag
+    calls = [_from_python_call(ln, schemas) for ln in lines]
+    return calls if calls and all(calls) else []
+
+
+def mentions_tool_syntax(text: str, schemas: dict) -> bool:
+    """True if a reply contains raw tool syntax a student should never see."""
+    return any(re.search(rf"\b{re.escape(n)}\s*\(", text or "") for n in schemas) or \
+        "<tool_call>" in (text or "")

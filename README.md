@@ -1,6 +1,6 @@
 # Advisor Sensei
 
-A conversational course advisor for Calvin University. A Python **MCP server** exposes search tools over the real Fall 2025 catalog (723 undergraduate sections), and a locally hosted LLM (Ollama, `qwen3:4b`) decides which tools to call and turns the results into recommendations. Everything runs on your own machine.
+A conversational course advisor for Calvin University. A Python **MCP server** exposes search tools over the real Fall 2025 catalog (723 undergraduate sections), and a locally hosted LLM (Ollama, `qwen3:4b-instruct-2507`) decides which tools to call and turns the results into recommendations. Everything runs on your own machine.
 
 > **Status:** v2.2 — model-driven tool calling with guardrails and an audit log. Still to come in v3: golden-set evaluation, hybrid retrieval, session memory.
 
@@ -29,10 +29,10 @@ Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), and [Ollama](https://ol
 
 ```bash
 uv sync
-ollama pull qwen3:4b
+ollama pull qwen3:4b-instruct-2507-q4_K_M
 
 uv run python -m sensei.agent                      # chat with the sensei
-uv run python -m sensei.agent --think              # ...with qwen3 thinking mode on
+uv run python -m sensei.agent --model qwen3:4b --think   # thinking model (slow)
 uv run python -m sensei.agent --debug              # ...showing tool calls under each reply
 uv run python -m scripts.show_audit                # replay the last session, turn by turn
 uv run pytest                                      # run the tests
@@ -58,6 +58,7 @@ uv run python -m scripts.analyze_conversations     # report on logged sessions
 | Size caps | Tool results capped at 12,000 chars; user messages at 1,000 |
 | Grounding check | Every course code in a reply must have appeared in a tool result this session; otherwise the reply is blocked, the model is told which courses failed and retries once, then a safe fallback |
 | Thinking leaks | Reasoning that leaks into replies is stripped (kept in the audit log) |
+| Text tool calls | A call the model prints as text (`find_courses("art")`) is parsed (literals only, offered tools only) and run for real; any raw tool syntax left in a reply is blocked |
 
 ### Audit log
 

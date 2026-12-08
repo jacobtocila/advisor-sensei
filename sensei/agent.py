@@ -21,9 +21,10 @@ from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Protocol
 
 from sensei.audit import AuditLog, NullAudit
-from sensei.tools import ToolValidationError, mcp_tool_to_ollama, parse_arguments, validate_arguments
+from sensei.tools import (ToolValidationError, mcp_tool_to_ollama, mentions_tool_syntax,
+                          parse_arguments, parse_text_tool_calls, validate_arguments)
 
-DEFAULT_MODEL = "qwen3:4b"
+DEFAULT_MODEL = "qwen3:4b-instruct-2507-q4_K_M"  # non-thinking: ~5x faster replies
 FAREWELL = "SENSEI VANISH!"
 
 # ---- Guardrail limits -------------------------------------------------------
@@ -101,8 +102,7 @@ class SenseiAgent:
         self.llm = llm
         self.execute_tool = execute_tool
         self.audit = audit or NullAudit()
-        # qwen3 soft switch: backs up Ollama's think=false, which it sometimes ignores
-        self.system_prompt = system_prompt if think else system_prompt + "\n/no_think"
+        self.system_prompt = system_prompt
         self.ollama_tools = [mcp_tool_to_ollama(t) for t in tools]
         # Allowlist: the only tools the model may call, with their schemas
         self.schemas = {t["function"]["name"]: t["function"]["parameters"] for t in self.ollama_tools}
@@ -160,10 +160,30 @@ class SenseiAgent:
             if leaked:
                 self.audit.event("guardrail", rule="thinking_leak",
                                  detail=f"{len(leaked)} chars", action="removed from reply")
+            if offer_tools and not calls:
+                # Fallback: the model printed a tool call as text instead of using the API
+                calls = parse_text_tool_calls(visible, self.schemas)
+                if calls:
+                    self.audit.event("guardrail", rule="text_tool_call", detail=visible[:200],
+                                     action=f"parsed {len(calls)} call(s) and ran them")
+                    visible = ""
 
             if not calls:
                 # The farewell belongs to the app at the very end, never mid-conversation
                 text = visible.replace(FAREWELL, "").strip()
+                # Guardrail: raw tool syntax must never reach the student
+                if mentions_tool_syntax(text, self.schemas):
+                    self.audit.event("guardrail", rule="tool_syntax_in_reply", detail=text[:200],
+                                     action="reply blocked; model asked to answer in plain words")
+                    if step < MAX_MODEL_STEPS_PER_TURN:
+                        messages.append({"role": "assistant", "content": text})
+                        messages.append({"role": "system", "content":
+                            "Do not write tool calls as text. Use the tool-calling interface, or "
+                            "answer the student in plain words."})
+                        text = ""
+                        continue
+                    text = ""
+                    break
                 # Guardrail: every course named must have come from a tool result
                 mentioned = course_codes(text)
                 ungrounded = sorted(mentioned - self.grounded)
