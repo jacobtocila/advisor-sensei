@@ -1,6 +1,6 @@
 [project]
 name = "advisor-sensei"
-version = "2.1.0"
+version = "2.2.0"
 description = "Conversational AI course advisor agent built on a Python MCP server"
 requires-python = ">=3.11"
 dependencies = [

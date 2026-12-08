@@ -1,12 +1,16 @@
 # uv run mcp dev mcp_service.py
 
 import json
+import sys
 
 from sensei.paths import DATA_FILE
 import re
 from mcp.server.fastmcp import FastMCP
 
-mcp = FastMCP("Course Advisor Service")
+# WARNING level keeps "Processing request..." INFO lines out of the chat window
+mcp = FastMCP("Course Advisor Service", log_level="WARNING")
+
+MAX_SEARCH_RESULTS = 10  # a 4B model reasons better over 10 good hits than 20
 
 # Load course sections data
 course_sections = []
@@ -23,9 +27,10 @@ def load_sections():
             if s.get("AcademicLevel") == "Undergraduate"
             and s.get("Campus") == "Grand Rapids Campus"
         ]
-        print(f"Loaded {len(course_sections)} undergraduate sections from Grand Rapids Campus")
+        # stderr, not stdout: stdout is the MCP protocol channel when run over stdio
+        print(f"Loaded {len(course_sections)} undergraduate sections from Grand Rapids Campus", file=sys.stderr)
     except FileNotFoundError:
-        print("Warning: AY25FA25_Sections.json not found. Tools will return empty results.")
+        print("Warning: AY25FA25_Sections.json not found. Tools will return empty results.", file=sys.stderr)
         course_sections = []
 
 # Load sections on startup
@@ -42,14 +47,10 @@ def normalize_text(text: str) -> str:
 @mcp.tool()
 def find_courses(query: str) -> str:
     """
-    Search for courses by text query across course titles, descriptions, and subject areas.
-    Returns a ranked list of matching courses with basic information.
-    
-    Args:
-        query: Search terms (e.g., "artificial intelligence", "chemistry", "writing")
-    
-    Returns:
-        JSON string with list of matching courses, ranked by relevance
+    Search the Calvin University Fall 2025 catalog by topic. Use this first whenever
+    the student describes an interest, goal, or subject. Pass 1-4 short topic keywords,
+    not a full sentence (good: "programming introduction", bad: "I want to learn to code").
+    Returns up to 20 sections ranked by keyword match, each with its exact section_name.
     """
     # print(f"[DEBUG] find_courses called with query: {query}")  # Uncomment for debugging
     
@@ -88,20 +89,16 @@ def find_courses(query: str) -> str:
     return json.dumps({
         "query": query,
         "total_results": len(results),
-        "results": results[:20]  # Limit to top 20
-    }, indent=2)
+        "results": results[:MAX_SEARCH_RESULTS]
+    })
 
 @mcp.tool()
 def find_sections_by_department(department: str) -> str:
     """
-    Find all course sections in a specific department.
-    Returns section names only - use get_section_details() for more information.
-    
-    Args:
-        department: Department code (e.g., "CS", "ENGL", "MATH", "CHEM", "DATA")
-    
-    Returns:
-        JSON string with list of section names in that department
+    List every section in one department. Use this only when the student names a
+    department or asks what a department offers. department is the subject code,
+    e.g. "CS", "MATH", "BIOL", "ENGL", "CHEM", "DATA", "PSYC".
+    Returns section names and titles only; call get_section_details for more.
     """
     # print(f"[DEBUG] find_sections_by_department called with: {department}")  # Uncomment for debugging
     
@@ -121,18 +118,14 @@ def find_sections_by_department(department: str) -> str:
         "department": dept_upper,
         "total_sections": len(matching_sections),
         "sections": matching_sections
-    }, indent=2)
+    })
 
 @mcp.tool()
 def get_section_details(section_name: str) -> str:
     """
-    Get complete details about a specific course section.
-    
-    Args:
-        section_name: Full section name (e.g., "CS 108-A", "ENGL 101-B")
-    
-    Returns:
-        JSON string with all available information about the section
+    Get full details for one section: description, meeting times, location, credit
+    hours, capacity, status. section_name must be an exact name returned by another
+    tool, e.g. "CS 108-A". Use this when the student asks about a specific course.
     """
     # print(f"[DEBUG] get_section_details called with: {section_name}")  # Uncomment for debugging
     
@@ -156,34 +149,12 @@ def get_section_details(section_name: str) -> str:
                 "end_date": section.get("SectionEndDate"),
                 "public_notes": section.get("PublicNotes"),
                 "delivery_mode": section.get("DeliveryMode")
-            }, indent=2)
+            })
     
     return json.dumps({
         "error": f"Section '{section_name}' not found",
         "suggestion": "Check the section name format (e.g., 'CS 108-A')"
     })
-
-@mcp.tool()
-def get_conversation_context(current_topic: str, student_interests: list[str], recommended_courses: list[str]) -> str:
-    """
-    Internal tool for the advisor to track conversation state and avoid repetition.
-    
-    Args:
-        current_topic: What the conversation is currently focused on
-        student_interests: List of interests/goals the student has mentioned
-        recommended_courses: List of courses already recommended (by section name)
-    
-    Returns:
-        JSON summary of conversation state for the advisor's reference
-    """
-    # print(f"[DEBUG] get_conversation_context called")  # Uncomment for debugging
-    
-    return json.dumps({
-        "current_topic": current_topic,
-        "student_interests": student_interests,
-        "courses_already_recommended": recommended_courses,
-        "reminder": "Use this context to avoid repeating recommendations and to personalize advice"
-    }, indent=2)
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

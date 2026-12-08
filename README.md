@@ -1,21 +1,24 @@
 # Advisor Sensei
 
-A conversational course advisor for Calvin University. A Python **MCP server** exposes search tools over the real Fall 2025 catalog (1,020 sections), and a locally hosted LLM (Ollama) turns the results into recommendations.
+A conversational course advisor for Calvin University. A Python **MCP server** exposes search tools over the real Fall 2025 catalog (723 undergraduate sections), and a locally hosted LLM (Ollama, `qwen3:4b`) decides which tools to call and turns the results into recommendations. Everything runs on your own machine.
 
-> **Status:** v2 (original class project, reorganized). v3 is in progress: hybrid retrieval, grounding checks against hallucinated courses, session memory, and a golden-set evaluation.
+> **Status:** v2.2 — model-driven tool calling with guardrails and an audit log. Still to come in v3: golden-set evaluation, hybrid retrieval, grounding checks, session memory.
 
 ## Layout
 
 ```
 sensei/          the app
   mcp_service.py   MCP server: find_courses, find_sections_by_department,
-                   get_section_details, get_conversation_context
-  agent.py         Ollama chat agent + MCP client (terminal UI)
-  conversation_logger.py  logs each session + 1-5 rating to logs/
+                   get_section_details
+  agent.py         agent loop + guardrails + terminal UI
+  tools.py         MCP -> Ollama tool conversion, argument validation
+  llm.py           Ollama /api/chat client
+  audit.py         audit log (logs/audit.jsonl)
+  conversation_logger.py  session transcript + 1-5 rating (logs/conversations.jsonl)
   paths.py         central file paths
 data/            AY25FA25_Sections.json (course catalog)
-tests/           pytest suite (20 tests)
-scripts/         performance benchmark, conversation analysis
+tests/           pytest suite (46 tests, no live model needed)
+scripts/         audit viewer, performance benchmark, conversation analysis
 eval/v2_baseline/  v2 logs, evaluation report, benchmark results
 docs/            original assignment, v2 report, screenshots
 ```
@@ -26,13 +29,37 @@ Requires Python 3.11+, [uv](https://docs.astral.sh/uv/), and [Ollama](https://ol
 
 ```bash
 uv sync
-ollama pull gemma3:1b-it-qat
+ollama pull qwen3:4b
 
 uv run python -m sensei.agent                      # chat with the sensei
+uv run python -m sensei.agent --think              # ...with qwen3 thinking mode on
+uv run python -m scripts.show_audit                # replay the last session, turn by turn
 uv run pytest                                      # run the tests
 uv run python -m scripts.performance_measurement   # benchmark the tools
 uv run python -m scripts.analyze_conversations     # report on logged sessions
 ```
+
+## How tool calling works
+
+1. On startup the agent asks the MCP server for its tools (`list_tools`). Each tool's JSON Schema comes from the Python type hints and docstring, so **the docstrings are the model's instructions**.
+2. Each turn, the model gets the conversation and the tool list, and either answers or asks for tool calls.
+3. Every tool call passes the guardrails, runs on the MCP server, and the result goes back to the model. This loops until the model answers.
+
+### Guardrails
+
+| Guardrail | What it does |
+|---|---|
+| Allowlist | Only tools the MCP server listed can run |
+| Argument validation | Required keys, no unknown keys, correct types, max 200-char strings |
+| Duplicate calls | An identical call in the same turn reuses the earlier result |
+| Tool budget | Max 5 tool calls per turn, then the model must answer |
+| Error capture | A failing tool becomes an error message the model can recover from |
+| Size caps | Tool results capped at 6,000 chars; user messages at 1,000 |
+| Grounding prompt | Model may only recommend courses a tool returned |
+
+### Audit log
+
+`logs/audit.jsonl` records every user message, model reply (with latency and any thinking), tool call (args, status, result, latency), guardrail hit, and final answer, tagged by session and turn. View it with `python -m scripts.show_audit` (`--list`, `--session ID`, `--full`).
 
 ## v2 baseline
 
@@ -40,4 +67,4 @@ From `eval/v2_baseline/`: 11 logged conversations, average rating 3.5/5. Known f
 
 - **Hallucination:** invented a "Cellular Biology" course, then returned FIN 201 when asked about it
 - **Retrieval:** word-overlap scoring matched "intro programming" to CORE 100 *Community and Commitments*
-- **Routing:** tool calls are picked by keyword rules in `agent.py`, not by the model
+- **Routing:** tool calls were picked by keyword rules, not by the model (fixed in v2.2)

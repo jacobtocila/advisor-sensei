@@ -8,7 +8,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Import the tool functions directly from mcp_service
-from sensei.mcp_service import find_courses, find_sections_by_department, get_section_details, get_conversation_context, load_sections
+from sensei.mcp_service import find_courses, find_sections_by_department, get_section_details, load_sections
 
 # Load sections before running tests
 load_sections()
@@ -175,38 +175,6 @@ class TestGetSectionDetails:
             
             for field in expected_fields:
                 assert field in data, f"Missing field: {field}"
-
-
-class TestGetConversationContext:
-    """Tests for the get_conversation_context tool"""
-    
-    def test_conversation_context_structure(self):
-        """Test that conversation context returns expected structure."""
-        result = get_conversation_context(
-            current_topic="computer science courses",
-            student_interests=["AI", "programming"],
-            recommended_courses=["CS 108-A", "CS 112-B"]
-        )
-        data = json.loads(result)
-        
-        assert "current_topic" in data
-        assert "student_interests" in data
-        assert "courses_already_recommended" in data
-        assert data["current_topic"] == "computer science courses"
-        assert len(data["student_interests"]) == 2
-        assert len(data["courses_already_recommended"]) == 2
-    
-    def test_empty_conversation_context(self):
-        """Test conversation context with empty lists."""
-        result = get_conversation_context(
-            current_topic="initial greeting",
-            student_interests=[],
-            recommended_courses=[]
-        )
-        data = json.loads(result)
-        
-        assert data["student_interests"] == []
-        assert data["courses_already_recommended"] == []
 
 
 class TestIntegrationScenarios:

@@ -1,0 +1,263 @@
+"""Unit tests for the agent loop and guardrails.
+
+These use a FakeLLM that returns scripted replies, so they test OUR code
+(loop, allowlist, validation, limits, audit log) deterministically and in
+milliseconds. How good the real model's answers are is a different question,
+measured by the golden eval set, not here.
+"""
+import asyncio
+import json
+
+import pytest
+
+from sensei import agent as agent_mod
+from sensei.agent import SenseiAgent
+from sensei.audit import AuditLog
+from sensei.mcp_service import mcp
+from sensei.tools import ToolValidationError, mcp_tool_to_ollama, parse_arguments, validate_arguments
+
+
+# ---- fakes -----------------------------------------------------------------
+def call(name, **args):
+    return {"function": {"name": name, "arguments": args}}
+
+
+def say(text):
+    return {"role": "assistant", "content": text}
+
+
+def use(*calls):
+    return {"role": "assistant", "content": "", "tool_calls": list(calls)}
+
+
+class FakeLLM:
+    """Returns scripted replies in order and records what it was sent."""
+
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.requests = []
+
+    async def chat(self, messages, tools=None):
+        self.requests.append({"messages": [dict(m) for m in messages], "tools": tools})
+        return self.replies.pop(0) if self.replies else say("")
+
+
+class FakeTools:
+    def __init__(self, fail_on=None):
+        self.calls = []
+        self.fail_on = fail_on or set()
+
+    async def __call__(self, name, args):
+        self.calls.append((name, args))
+        if name in self.fail_on:
+            raise RuntimeError("database on fire")
+        return json.dumps({"tool": name, "args": args, "results": ["CS 108-A"]})
+
+
+@pytest.fixture(scope="module")
+def mcp_tools():
+    return asyncio.run(mcp.list_tools())
+
+
+def make(mcp_tools, *replies, audit=None, fail_on=None):
+    llm, tools = FakeLLM(*replies), FakeTools(fail_on)
+    return SenseiAgent(llm, mcp_tools, tools, audit=audit), llm, tools
+
+
+def run(agent, msg):
+    return asyncio.run(agent.respond(msg))
+
+
+# ---- MCP -> Ollama conversion ------------------------------------------------
+class TestToolConversion:
+    def test_exposes_exactly_three_tools(self, mcp_tools):
+        assert sorted(t.name for t in mcp_tools) == [
+            "find_courses", "find_sections_by_department", "get_section_details"]
+
+    def test_ollama_format(self, mcp_tools):
+        t = mcp_tool_to_ollama(next(t for t in mcp_tools if t.name == "find_courses"))
+        assert t["type"] == "function"
+        fn = t["function"]
+        assert fn["name"] == "find_courses"
+        assert "Calvin" in fn["description"]
+        assert fn["parameters"]["required"] == ["query"]
+        assert fn["parameters"]["properties"]["query"] == {"type": "string"}
+
+
+# ---- argument validation -----------------------------------------------------
+SCHEMA = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+
+
+class TestValidation:
+    def test_valid_args_are_stripped(self):
+        assert validate_arguments(SCHEMA, {"query": "  biology "}) == {"query": "biology"}
+
+    @pytest.mark.parametrize("args, msg", [
+        ({}, "missing"),
+        ({"query": "x", "limit": 5}, "unknown"),
+        ({"query": 42}, "must be string"),
+        ({"query": "   "}, "cannot be empty"),
+        ({"query": "a" * 500}, "too long"),
+    ])
+    def test_bad_args_rejected(self, args, msg):
+        with pytest.raises(ToolValidationError, match=msg):
+            validate_arguments(SCHEMA, args)
+
+    def test_arguments_as_json_string(self):
+        assert parse_arguments('{"query": "art"}') == {"query": "art"}
+
+    def test_garbage_arguments(self):
+        with pytest.raises(ToolValidationError):
+            parse_arguments("{not json")
+
+
+# ---- agent loop --------------------------------------------------------------
+class TestAgentLoop:
+    def test_plain_answer_no_tools(self, mcp_tools):
+        agent, llm, tools = make(mcp_tools, say("What do you wish to study?"))
+        r = run(agent, "hi")
+        assert r.text == "What do you wish to study?"
+        assert tools.calls == [] and r.steps == 1
+        assert llm.requests[0]["tools"]  # tools were offered
+
+    def test_tool_call_then_answer(self, mcp_tools):
+        agent, llm, tools = make(mcp_tools,
+                                 use(call("find_courses", query="intro programming")),
+                                 say("Try CS 108-A: Introduction to Computing."))
+        r = run(agent, "I want to learn to code")
+        assert tools.calls == [("find_courses", {"query": "intro programming"})]
+        assert r.text.startswith("Try CS 108-A") and r.steps == 2
+        second = llm.requests[1]["messages"]
+        assert second[-2]["role"] == "assistant" and second[-2]["tool_calls"]
+        assert second[-1]["role"] == "tool" and "CS 108-A" in second[-1]["content"]
+
+    def test_model_can_chain_tools(self, mcp_tools):
+        agent, _, tools = make(mcp_tools,
+                               use(call("find_courses", query="biology")),
+                               use(call("get_section_details", section_name="BIOL 161-A")),
+                               say("BIOL 161-A meets MWF."))
+        r = run(agent, "biology class times?")
+        assert [c[0] for c in tools.calls] == ["find_courses", "get_section_details"]
+        assert r.steps == 3
+
+    def test_history_keeps_only_user_and_assistant(self, mcp_tools):
+        agent, llm, _ = make(mcp_tools, use(call("find_courses", query="art")),
+                             say("Here are art courses."), say("You're welcome."))
+        run(agent, "art?")
+        run(agent, "thanks")
+        assert [m["role"] for m in agent.history] == ["user", "assistant"] * 2
+        sent = llm.requests[-1]["messages"]
+        assert not any(m["role"] == "tool" for m in sent)
+
+
+# ---- guardrails --------------------------------------------------------------
+class TestGuardrails:
+    def test_unknown_tool_blocked(self, mcp_tools):
+        agent, llm, tools = make(mcp_tools, use(call("delete_database")), say("Sorry."))
+        r = run(agent, "do it")
+        assert tools.calls == []
+        assert r.tool_calls[0].status == "blocked"
+        assert "unknown tool" in llm.requests[1]["messages"][-1]["content"]
+
+    def test_get_conversation_context_is_gone(self, mcp_tools):
+        agent, _, tools = make(mcp_tools, use(call("get_conversation_context",
+                                                   current_topic="x")), say("ok"))
+        r = run(agent, "x")
+        assert r.tool_calls[0].status == "blocked" and tools.calls == []
+
+    def test_invalid_args_blocked_and_model_told(self, mcp_tools):
+        agent, llm, tools = make(mcp_tools, use(call("find_courses", q="art")),
+                                 use(call("find_courses", query="art")), say("Art!"))
+        r = run(agent, "art")
+        assert [c.status for c in r.tool_calls] == ["blocked", "ok"]
+        assert tools.calls == [("find_courses", {"query": "art"})]
+        assert "invalid arguments" in llm.requests[1]["messages"][-1]["content"]
+
+    def test_tool_crash_becomes_error_for_model(self, mcp_tools):
+        agent, llm, _ = make(mcp_tools, use(call("find_courses", query="art")),
+                             say("The catalog is resting."), fail_on={"find_courses"})
+        r = run(agent, "art")
+        assert r.tool_calls[0].status == "error"
+        assert "database on fire" in llm.requests[1]["messages"][-1]["content"]
+        assert r.text == "The catalog is resting."
+
+    def test_duplicate_call_not_rerun(self, mcp_tools):
+        agent, _, tools = make(mcp_tools, use(call("find_courses", query="art")),
+                               use(call("find_courses", query="art")), say("done"))
+        r = run(agent, "art")
+        assert len(tools.calls) == 1
+        assert [c.status for c in r.tool_calls] == ["ok", "duplicate"]
+
+    def test_tool_budget_forces_answer(self, mcp_tools):
+        loops = [use(call("find_courses", query=f"topic {i}")) for i in range(10)]
+        agent, llm, tools = make(mcp_tools, *loops)
+        llm.replies.insert(agent_mod.MAX_TOOL_CALLS_PER_TURN, say("Here is what I found."))
+        r = run(agent, "everything")
+        assert len(tools.calls) == agent_mod.MAX_TOOL_CALLS_PER_TURN
+        assert llm.requests[-1]["tools"] is None       # tools withheld on the final step
+        assert r.text == "Here is what I found."
+
+    def test_many_calls_in_one_reply_capped(self, mcp_tools):
+        burst = use(*[call("find_courses", query=f"t{i}") for i in range(8)])
+        agent, _, tools = make(mcp_tools, burst, say("ok"))
+        r = run(agent, "go")
+        assert len(tools.calls) == agent_mod.MAX_TOOL_CALLS_PER_TURN
+        assert sum(c.status == "blocked" for c in r.tool_calls) == 3
+
+    def test_long_user_message_rejected_without_model_call(self, mcp_tools):
+        agent, llm, _ = make(mcp_tools, say("never sent"))
+        r = run(agent, "a" * (agent_mod.MAX_USER_MESSAGE_CHARS + 1))
+        assert llm.requests == [] and "grasshopper" in r.text
+
+    def test_large_tool_result_truncated(self, mcp_tools):
+        agent, llm, _ = make(mcp_tools, use(call("find_courses", query="x")), say("ok"))
+
+        async def huge(name, args):
+            return "x" * 50_000
+        agent.execute_tool = huge
+        run(agent, "x")
+        sent = llm.requests[1]["messages"][-1]["content"]
+        assert len(sent) <= agent_mod.MAX_TOOL_RESULT_CHARS + 20 and sent.endswith("[truncated]")
+
+    def test_empty_model_reply_gets_fallback(self, mcp_tools):
+        agent, _, _ = make(mcp_tools, say("   "))
+        assert "clouded" in run(agent, "hello").text
+
+    def test_system_prompt_keeps_persona(self):
+        assert "SENSEI VANISH!" in agent_mod.SYSTEM_PROMPT
+        assert "Never invent" in agent_mod.SYSTEM_PROMPT
+
+
+# ---- audit log ---------------------------------------------------------------
+class TestAuditLog:
+    def test_full_turn_is_audited(self, mcp_tools, tmp_path):
+        audit = AuditLog(session_id="t1", path=tmp_path / "audit.jsonl")
+        agent, _, _ = make(mcp_tools, use(call("find_courses", query="art"), call("nope")),
+                           say("Art courses."), audit=audit)
+        run(agent, "art please")
+        events = [json.loads(l) for l in (tmp_path / "audit.jsonl").read_text().splitlines()]
+        kinds = [e["event"] for e in events]
+        assert kinds == ["user_message", "model_reply", "tool_call", "tool_call",
+                         "model_reply", "assistant_message"]
+        assert all(e["session_id"] == "t1" and e["turn"] == 1 for e in events)
+        ok, blocked = events[2], events[3]
+        assert ok["tool"] == "find_courses" and ok["args"] == {"query": "art"}
+        assert ok["status"] == "ok" and "CS 108-A" in ok["result"]
+        assert blocked["status"] == "blocked"
+        assert events[-1]["content"] == "Art courses."
+
+    def test_turns_increment(self, mcp_tools, tmp_path):
+        audit = AuditLog(session_id="t2", path=tmp_path / "a.jsonl")
+        agent, _, _ = make(mcp_tools, say("one"), say("two"), audit=audit)
+        run(agent, "a")
+        run(agent, "b")
+        turns = {json.loads(l)["turn"] for l in (tmp_path / "a.jsonl").read_text().splitlines()}
+        assert turns == {1, 2}
+
+    def test_guardrail_events_logged(self, mcp_tools, tmp_path):
+        audit = AuditLog(session_id="t3", path=tmp_path / "a.jsonl")
+        agent, _, _ = make(mcp_tools, audit=audit)
+        run(agent, "a" * 5000)
+        events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
+        assert any(e["event"] == "guardrail" and e["rule"] == "max_user_message_chars"
+                   for e in events)

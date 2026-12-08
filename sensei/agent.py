@@ -1,346 +1,315 @@
+"""Advisor Sensei: a course-advisor agent where the model decides which tools to call.
+
+How a turn works:
+  1. The student's message is added to the conversation.
+  2. The model gets the conversation plus the list of tools from the MCP server.
+  3. If it asks for tools, each call is checked by the guardrails, run on the
+     MCP server, and the result is handed back to the model.
+  4. Repeat until the model answers in plain text (or a step limit is hit).
+
+Run it:  uv run python -m sensei.agent            (add --think or --model NAME)
+"""
+from __future__ import annotations
+
+import argparse
 import asyncio
 import json
-import httpx
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-from sensei.conversation_logger import ConversationLogger
+import sys
+import time
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Protocol
 
-# MCP server configuration
-server_params = StdioServerParameters(
-    command="uv",
-    args=["run", "python", "-m", "sensei.mcp_service"],
-)
+from sensei.audit import AuditLog, NullAudit
+from sensei.tools import ToolValidationError, mcp_tool_to_ollama, parse_arguments, validate_arguments
 
-# Ollama configuration
-OLLAMA_URL = "http://localhost:11434/api/chat"
-OLLAMA_MODEL = "gemma3:1b-it-qat"
+DEFAULT_MODEL = "qwen3:4b"
+FAREWELL = "SENSEI VANISH!"
 
-# Initialize conversation logger
-logger = ConversationLogger()
+# ---- Guardrail limits -------------------------------------------------------
+MAX_TOOL_CALLS_PER_TURN = 5      # stop runaway loops
+MAX_MODEL_STEPS_PER_TURN = 6     # model calls per turn (tool rounds + final answer)
+MAX_USER_MESSAGE_CHARS = 1000    # reject pasted essays / prompt-stuffing
+MAX_TOOL_RESULT_CHARS = 6000     # keep the small model's context window sane
+MAX_HISTORY_MESSAGES = 12        # past user/assistant messages sent each turn
 
-# Configuration
-DEBUG_MODE = False  # Set to True to see what the model receives
+SYSTEM_PROMPT = f"""You are Sensei, the course advisor for Calvin University students. You are calm, \
+patient, and wise, like an old martial-arts master. Call the student "young grasshopper" now and \
+then, and keep replies short: 2-5 sentences plus any course list.
 
-class SmartOllamaAgent:
-    """Ollama agent that automatically calls tools based on user intent"""
-    
-    def __init__(self, model_name: str, mcp_session: ClientSession):
-        self.model_name = model_name
-        self.mcp_session = mcp_session
-        self.conversation_history = []
-        self.last_search_results = []
-    
-    async def load_tools(self):
-        """Load tools from MCP server"""
-        print("🔧 Connecting to Course Advisor MCP service...")
-        tool_list = await self.mcp_session.list_tools()
-        for tool in tool_list.tools:
-            print(f"   ✓ Registered tool: {tool.name}")
-    
-    async def call_tool(self, tool_name: str, arguments: dict) -> dict:
-        """Execute a tool call via MCP and return parsed JSON"""
-        # Log tool call
-        if logger.current_conversation:
-            logger.current_conversation["tool_calls"].append({
-                "tool": tool_name,
-                "args": arguments
-            })
-        
-        result = await self.mcp_session.call_tool(tool_name, arguments=arguments)
-        result_text = result.content[0].text if result.content else "{}"
-        
+You have tools that search the real Fall 2025 Calvin course catalog.
+
+Rules:
+- Recommend only courses that a tool returned in this conversation. Never invent a course, \
+section, title, time, or instructor.
+- Always write a course as its exact section name and title from the tool, e.g. "CS 108-A: Introduction to Computing".
+- If the student's request is clear enough to search, search right away. If it is too vague, \
+ask one short question first.
+- Search with short topic keywords ("biology evolution"), not the student's whole sentence.
+- If a search finds nothing useful, say so and suggest different keywords. Do not guess.
+- Recommend 2-4 courses at most, each with one line on why it fits.
+- You only advise on Calvin courses. Politely decline unrelated requests.
+- When the student says goodbye, end your reply with "{FAREWELL}"."""
+
+
+class LLM(Protocol):
+    async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict: ...
+
+
+ToolExecutor = Callable[[str, dict], Awaitable[str]]
+
+
+@dataclass
+class ToolCallRecord:
+    tool: str
+    args: dict
+    status: str              # ok | error | blocked | duplicate
+    latency_ms: float = 0.0
+    error: str | None = None
+
+
+@dataclass
+class TurnResult:
+    text: str
+    tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    steps: int = 0
+
+
+class SenseiAgent:
+    def __init__(self, llm: LLM, tools: list, execute_tool: ToolExecutor,
+                 audit: AuditLog | None = None, system_prompt: str = SYSTEM_PROMPT):
+        """
+        llm:          anything with `async chat(messages, tools) -> message dict`
+        tools:        MCP Tool objects from session.list_tools()
+        execute_tool: async (name, args) -> result text; runs the tool on the MCP server
+        """
+        self.llm = llm
+        self.execute_tool = execute_tool
+        self.audit = audit or NullAudit()
+        self.system_prompt = system_prompt
+        self.ollama_tools = [mcp_tool_to_ollama(t) for t in tools]
+        # Allowlist: the only tools the model may call, with their schemas
+        self.schemas = {t["function"]["name"]: t["function"]["parameters"] for t in self.ollama_tools}
+        self.history: list[dict] = []   # finished user/assistant exchanges only
+
+    # ---- public ------------------------------------------------------------
+    async def respond(self, user_message: str) -> TurnResult:
+        turn = self.audit.next_turn()
+        user_message = (user_message or "").strip()
+        self.audit.event("user_message", content=user_message)
+
+        if len(user_message) > MAX_USER_MESSAGE_CHARS:
+            text = (f"Too many words at once, young grasshopper. Please keep your question under "
+                    f"{MAX_USER_MESSAGE_CHARS} characters.")
+            self.audit.event("guardrail", rule="max_user_message_chars",
+                             detail=f"{len(user_message)} chars", action="rejected")
+            self.audit.event("assistant_message", content=text)
+            return TurnResult(text=text)
+
+        messages = [{"role": "system", "content": self.system_prompt},
+                    *self.history[-MAX_HISTORY_MESSAGES:],
+                    {"role": "user", "content": user_message}]
+        records: list[ToolCallRecord] = []
+        seen: dict[str, str] = {}   # (tool+args) -> result, for duplicate calls
+        text = ""
+        step = 0
+
+        while step < MAX_MODEL_STEPS_PER_TURN:
+            step += 1
+            # Offer tools until the per-turn tool budget is spent, then force an answer.
+            budget_left = len(records) < MAX_TOOL_CALLS_PER_TURN
+            last_step = step == MAX_MODEL_STEPS_PER_TURN
+            offer_tools = budget_left and not last_step
+            if not offer_tools and step > 1:
+                self.audit.event("guardrail", rule="tool_budget",
+                                 detail=f"{len(records)} tool calls, step {step}",
+                                 action="tools withheld; model must answer")
+                messages.append({"role": "system", "content":
+                                 "Tool limit reached. Answer the student now using only the "
+                                 "tool results above."})
+
+            t0 = time.perf_counter()
+            reply = await self.llm.chat(messages, self.ollama_tools if offer_tools else None)
+            latency = (time.perf_counter() - t0) * 1000
+            calls = (reply.get("tool_calls") or []) if offer_tools else []
+            self.audit.event("model_reply", step=step, content=reply.get("content", ""),
+                             thinking=reply.get("thinking"), latency_ms=round(latency, 1),
+                             tool_calls=[_summarize_call(c) for c in calls])
+
+            if not calls:
+                text = (reply.get("content") or "").strip()
+                break
+
+            messages.append({"role": "assistant", "content": reply.get("content", ""),
+                             "tool_calls": calls})
+            for call in calls:
+                if len(records) >= MAX_TOOL_CALLS_PER_TURN:
+                    name = (call.get("function") or {}).get("name", "?")
+                    result = _error("tool call limit reached for this turn")
+                    records.append(ToolCallRecord(name, {}, "blocked", error="tool budget"))
+                    self.audit.event("tool_call", step=step, tool=name, args={},
+                                     status="blocked", result=result)
+                else:
+                    name, result = await self._run_call(call, step, records, seen)
+                messages.append({"role": "tool", "tool_name": name, "content": result})
+
+        if not text:
+            text = ("The path is clouded, young grasshopper. I could not find an answer. "
+                    "Try asking another way.")
+            self.audit.event("guardrail", rule="empty_reply", action="fallback message")
+
+        self.history += [{"role": "user", "content": user_message},
+                         {"role": "assistant", "content": text}]
+        self.audit.event("assistant_message", content=text, steps=step,
+                         tool_calls=len(records))
+        return TurnResult(text=text, tool_calls=records, steps=step)
+
+    # ---- internals ---------------------------------------------------------
+    async def _run_call(self, call: dict, step: int, records: list[ToolCallRecord],
+                        seen: dict[str, str]) -> tuple[str, str]:
+        fn = call.get("function") or {}
+        name = fn.get("name") or "?"
+
+        def log(status, args, result, latency=0.0, error=None):
+            records.append(ToolCallRecord(name, args, status, round(latency, 1), error))
+            self.audit.event("tool_call", step=step, tool=name, args=args, status=status,
+                             latency_ms=round(latency, 1), error=error, result=result)
+
+        # Guardrail 1: allowlist
+        if name not in self.schemas:
+            result = _error(f"unknown tool '{name}'. Available tools: {', '.join(self.schemas)}")
+            log("blocked", {}, result, error="not in allowlist")
+            return name, result
+
+        # Guardrail 2: argument validation against the tool's schema
         try:
-            return json.loads(result_text)
-        except:
-            return {"error": "Could not parse tool result", "raw": result_text}
-    
-    def detect_intent(self, user_message: str) -> dict:
-        """Detect what the user wants and which tool to call"""
-        message_lower = user_message.lower()
-        
-        # Check if asking for more details about a specific course
-        if any(word in message_lower for word in ["tell me more", "more about", "details about", "what time", "when does", "who teaches", "where is"]):
-            # If they mention a specific section in the message
-            import re
-            section_pattern = r'\b[A-Z]{2,4}\s+\d{3}[A-Z]?-[A-Z0-9]+\b'
-            matches = re.findall(section_pattern, user_message.upper())
-            if matches:
-                return {"action": "get_details", "section_name": matches[0]}
-        
-        # Check if this is a follow-up question (short response)
-        if len(user_message.split()) < 5:
-            return {"action": "chat"}  # Just continue conversation
-        
-        # Check for department-specific request
-        departments = ["CS", "MATH", "ENGL", "CHEM", "DATA", "PHYS", "BIO", "PSYCH", "HIST", "PHIL"]
-        for dept in departments:
-            if dept.lower() in message_lower or f"{dept} " in message_lower:
-                if "all" in message_lower or "list" in message_lower or "what" in message_lower:
-                    return {"action": "list_department", "department": dept}
-        
-        # Check if they're answering a question (don't search immediately)
-        conversation_starters = ["i want", "i'm interested", "show me", "find me", "recommend"]
-        is_initial_query = any(starter in message_lower for starter in conversation_starters)
-        
-        # Only search if it's an initial query or they've been asked 2+ questions
-        turns_in_conversation = len(self.conversation_history) // 2  # Rough estimate
-        
-        if is_initial_query and turns_in_conversation < 3:
-            # Early in conversation - ask questions instead of searching
-            return {"action": "chat"}
-        
-        # After 3+ turns or explicit search request, do the search
-        # Extract keywords (remove common filler words)
-        filler_words = {"i", "want", "to", "learn", "about", "interested", "in", "take", "course", "class", "classes", "courses", "a", "an", "the", "some", "show", "me", "find", "like", "would", "love", "really"}
-        keywords = [word for word in message_lower.split() if word not in filler_words and len(word) > 2]
-        
-        if keywords and turns_in_conversation >= 3:
-            return {"action": "search_courses", "query": " ".join(keywords)}
-        
-        return {"action": "chat"}  # Default to continuing conversation
-    
-    async def chat(self, user_message: str, system_prompt: str = None) -> str:
-        """Send a message and get response with automatic tool calling"""
-        
-        # Add user message to history
-        if user_message:
-            self.conversation_history.append({
-                "role": "user",
-                "content": user_message
-            })
-        
-        # Detect intent and call appropriate tool
-        intent = self.detect_intent(user_message) if user_message else {"action": "chat"}
-        tool_context = ""
-        
-        if intent["action"] == "get_details":
-            # Get specific section details
-            section_name = intent["section_name"]
-            details = await self.call_tool("get_section_details", {"section_name": section_name})
-            
-            if "error" not in details:
-                tool_context = f"\n\n--- SECTION DETAILS FOR {section_name} ---\n"
-                tool_context += f"Title: {details.get('title', 'N/A')}\n"
-                tool_context += f"Meeting Times: {details.get('meeting_patterns', 'N/A')}\n"
-                tool_context += f"Location: {details.get('location', 'N/A')}\n"
-                tool_context += f"Instructor: Information not available\n"
-                tool_context += f"Hours: {details.get('hours', 'N/A')}\n"
-                tool_context += f"Status: {details.get('status', 'N/A')}\n"
-                tool_context += f"Capacity: {details.get('enrolled_capacity', 'N/A')}\n"
-                tool_context += "--- END DETAILS ---\n\nShare these details with the student."
-            else:
-                tool_context = f"\n\n--- Could not find details for {section_name} ---\n"
-        
-        elif intent["action"] == "search_courses":
-            # Automatically search for courses
-            query = intent["query"]
-            if DEBUG_MODE:
-                print(f"\n[DEBUG] Calling find_courses with query: '{query}'\n")
-            
-            search_results = await self.call_tool("find_courses", {"query": query})
-            
-            if DEBUG_MODE:
-                print(f"\n[DEBUG] Raw search results: {json.dumps(search_results, indent=2)[:1000]}\n")
-            
-            if "results" in search_results and search_results["results"]:
-                self.last_search_results = search_results["results"][:5]  # Keep top 5
-                
-                if DEBUG_MODE:
-                    print(f"\n[DEBUG] Found {len(self.last_search_results)} courses\n")
-                
-                # Format results for the model - be VERY explicit
-                course_list = []
-                for i, course in enumerate(self.last_search_results, 1):
-                    course_list.append(
-                        f"{i}. SECTION: {course['section_name']} | TITLE: {course['title']}\n"
-                        f"   DESCRIPTION: {course['description_preview']}"
-                    )
-                
-                tool_context = (
-                    f"\n\n========== COURSE DATABASE RESULTS ==========\n"
-                    f"Search query: '{query}'\n"
-                    f"Found {len(self.last_search_results)} matching courses in the database.\n\n"
-                    + "\n\n".join(course_list) + 
-                    f"\n========== END DATABASE RESULTS ==========\n\n"
-                    f"CRITICAL INSTRUCTION: You MUST present courses EXACTLY as listed above. "
-                    f"Copy the SECTION names and TITLES word-for-word. "
-                    f"Do NOT invent or modify course names, numbers, or descriptions. "
-                    f"Only recommend 2-3 courses from this list."
-                )
-                if DEBUG_MODE:
-                    print(f"\n[DEBUG] Tool context being sent to model:\n{tool_context}\n")
-            else:
-                if DEBUG_MODE:
-                    print(f"\n[DEBUG] No results found in search_results\n")
-                tool_context = f"\n\n--- NO COURSES FOUND ---\nSearch for '{query}' returned no results. Ask the student to try different keywords.\n---"
-        
-        elif intent["action"] == "list_department":
-            dept = intent["department"]
-            dept_results = await self.call_tool("find_sections_by_department", {"department": dept})
-            
-            if "sections" in dept_results and dept_results["sections"]:
-                sections = dept_results["sections"][:10]  # Limit to 10
-                section_list = [f"- {s['section_name']}: {s['title']}" for s in sections]
-                tool_context = f"\n\n--- {dept} DEPARTMENT COURSES ---\n" + "\n".join(section_list) + f"\n\nShowing {len(sections)} of {dept_results['total_sections']} total sections.\n---"
-            else:
-                tool_context = f"\n\n--- No courses found in {dept} department ---\n"
-        
-        # Build full prompt
-        full_prompt = user_message
-        if tool_context:
-            full_prompt = tool_context + "\n\n" + user_message
-        
-        # Prepare messages
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        
-        # Add conversation history (last 10 messages)
-        messages.extend(self.conversation_history[-10:])
-        
-        # If we have tool context, update the last user message
-        if tool_context and messages:
-            messages[-1] = {"role": "user", "content": full_prompt}
-        
-        # Make request to Ollama
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(
-                OLLAMA_URL,
-                json={
-                    "model": self.model_name,
-                    "messages": messages,
-                    "stream": False,
-                    "temperature": 0.7
-                }
-            )
-            
-            if response.status_code != 200:
-                error_text = response.text
-                return f"Error: Ollama API failed - {error_text[:200]}"
-            
-            result = response.json()
-            assistant_content = result.get("message", {}).get("content", "")
-            
-            # Add to history
-            self.conversation_history.append({
-                "role": "assistant",
-                "content": assistant_content
-            })
-            
-            return assistant_content
+            args = validate_arguments(self.schemas[name], parse_arguments(fn.get("arguments")))
+        except ToolValidationError as e:
+            result = _error(f"invalid arguments for {name}: {e}")
+            log("blocked", fn.get("arguments") if isinstance(fn.get("arguments"), dict) else {},
+                result, error=str(e))
+            return name, result
 
-async def main():
-    async with stdio_client(server_params) as (read, write):
+        # Guardrail 3: identical repeat call in the same turn -> reuse, don't re-run
+        key = f"{name}:{json.dumps(args, sort_keys=True)}"
+        if key in seen:
+            log("duplicate", args, seen[key])
+            return name, seen[key]
+
+        # Run it. Guardrail 4: a crashing tool becomes an error the model can react to.
+        t0 = time.perf_counter()
+        try:
+            result = await self.execute_tool(name, args)
+            status, error = "ok", None
+        except Exception as e:  # noqa: BLE001 - any tool failure goes back to the model
+            result, status, error = _error(f"{name} failed: {e}"), "error", str(e)
+        latency = (time.perf_counter() - t0) * 1000
+
+        # Guardrail 5: cap result size
+        if len(result) > MAX_TOOL_RESULT_CHARS:
+            result = result[:MAX_TOOL_RESULT_CHARS] + "\n...[truncated]"
+        seen[key] = result
+        log(status, args, result, latency, error)
+        return name, result
+
+
+def _error(msg: str) -> str:
+    return json.dumps({"error": msg})
+
+
+def _summarize_call(call: dict) -> dict:
+    fn = call.get("function") or {}
+    return {"tool": fn.get("name"), "args": fn.get("arguments")}
+
+
+# ---- Terminal app -----------------------------------------------------------
+async def main(model: str, think: bool) -> None:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from sensei.conversation_logger import ConversationLogger
+    from sensei.llm import LLMError, OllamaClient
+    from sensei.paths import ROOT
+
+    server = StdioServerParameters(command=sys.executable, args=["-m", "sensei.mcp_service"],
+                                   cwd=str(ROOT))
+    async with stdio_client(server) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            
-            # Create agent
-            agent = SmartOllamaAgent(OLLAMA_MODEL, session)
-            await agent.load_tools()
+            tools = (await session.list_tools()).tools
 
+            async def execute_tool(name: str, args: dict) -> str:
+                res = await session.call_tool(name, arguments=args)
+                text = "".join(getattr(c, "text", "") for c in res.content) or "{}"
+                if res.isError:
+                    raise RuntimeError(text[:300])
+                return text
+
+            audit = AuditLog()
+            convo = ConversationLogger()
+            agent = SenseiAgent(OllamaClient(model, think=think), tools, execute_tool, audit)
+            audit.event("session_start", model=model, think=think,
+                        tools=[t.name for t in tools])
+            convo.start_conversation(conversation_id=audit.session_id)
+            convo.add_metadata(model=model, think=think, version="2.2")
+
+            greeting = ("Welcome, young grasshopper. I am Sensei. Tell me what you wish to "
+                        "study, and I will search the Calvin catalog for your path.")
             print("\n" + "=" * 70)
-            print("🧘 WELCOME TO THE CALVIN UNIVERSITY COURSE ADVISOR")
+            print(f"🧘 ADVISOR SENSEI   model: {model}   thinking: {'on' if think else 'off'}")
+            print(f"   tools: {', '.join(t.name for t in tools)}")
+            print("   type 'exit' to leave")
             print("=" * 70)
-            print("\nYou are about to consult with a wise sensei who will guide you")
-            print("in your academic journey at Calvin University.")
-            print("\nType your messages to begin the conversation.")
-            print("Type 'exit' or press Ctrl+C to end the session.")
-            print("=" * 70 + "\n")
+            print(f"\n🧘 Sensei: {greeting}\n")
+            convo.log_turn("assistant", greeting)
 
-            # Sensei system prompt
-            system_prompt = """You are a wise sensei advisor at Calvin University. Call students "young grasshopper."
+            async def finish():
+                print(f"\n🧘 Sensei: May your path be clear, young grasshopper. {FAREWELL} 💨\n")
+                rating = notes = None
+                try:
+                    raw = input("📝 Rate this conversation 1-5 (Enter to skip): ").strip()
+                    rating = int(raw) if raw.isdigit() and 1 <= int(raw) <= 5 else None
+                    notes = input("📝 Notes (Enter to skip): ").strip() or None
+                except (EOFError, KeyboardInterrupt):
+                    pass
+                convo.end_conversation(user_rating=rating, notes=notes)
+                audit.event("session_end", rating=rating, notes=notes)
+                print(f"✅ Saved session {audit.session_id} (logs/audit.jsonl)\n")
 
-YOUR MISSION: Have a genuine conversation to understand the student deeply before recommending courses.
-
-CONVERSATION FLOW:
-1. First response: Greet warmly and ask ONE specific question about their interests or background
-2. Based on their answer: Ask 1-2 follow-up questions to understand better (Why this interest? What experience do they have? What are their goals?)
-3. After 2-3 exchanges: Use find_courses to search and present 2-3 relevant courses
-4. After recommending: Ask if they want more details, or offer to explore related areas
-
-CRITICAL RULES:
-- NEVER recommend courses without first using find_courses tool
-- ONLY mention courses that appear in search results - copy section names EXACTLY
-- Ask clarifying questions BEFORE searching to get better results
-- Be conversational and curious - show genuine interest in the student's journey
-- After recommendations, offer to dive deeper (meeting times, related courses, prerequisites)
-
-STYLE:
-- Wise but warm - use "young grasshopper" and sensei wisdom
-- Ask thoughtful questions to understand their path
-- 2-3 sentences per response, conversational tone
-- Encourage exploration and curiosity
-
-Example good conversation:
-Student: "I want to learn programming"
-You: "Ah, young grasshopper seeks the way of code! Tell me, what draws you to programming? Are you interested in building websites, analyzing data, creating games, or something else?"
-Student: "I want to build websites"
-You: "Excellent! Building for the web is a valuable skill. Have you worked with any web technologies before, or would this be your first journey into web development?"
-Student: "First time"
-You: [NOW search with find_courses(query="web development programming introduction") and recommend from results]
-
-Remember: Conversation first, recommendations second. Build understanding before prescribing solutions."""
-
-            # Start logging
-            logger.start_conversation()
-            logger.add_metadata(scenario="general_usage", test_case="n/a")
-            
-            # Simple hardcoded greeting to avoid any model confusion
-            greeting = "Ah, young grasshopper! Welcome to your journey at Calvin University. What subject sparks your curiosity today?"
-            
-            print("🧘 Sensei: ", end="", flush=True)
-            print(greeting)
-            print()
-            
-            # Log the greeting
-            logger.log_turn("assistant", greeting)
-
-            # Main conversation loop
             while True:
                 try:
-                    user_input = input("🎓 You: ").strip()
-                    
-                    if not user_input:
-                        print("(Please type something or 'exit' to quit)\n")
-                        continue
-                    
-                    if user_input.lower() in ['exit', 'quit', 'bye', 'goodbye']:
-                        print("\n🧘 Sensei: May your path be filled with wisdom, young grasshopper. Farewell! 🙏\n")
-                        
-                        # End conversation logging
-                        print("\n📝 Please rate this conversation (1-5, or press Enter to skip): ", end="")
-                        rating_input = input().strip()
-                        rating = int(rating_input) if rating_input.isdigit() and 1 <= int(rating_input) <= 5 else None
-                        
-                        print("📝 Any notes about this conversation? (or press Enter to skip): ", end="")
-                        notes = input().strip() or None
-                        
-                        conv_id = logger.end_conversation(user_rating=rating, notes=notes)
-                        print(f"✅ Conversation {conv_id} saved to conversations.jsonl\n")
-                        break
-                    
-                    # Log user input
-                    logger.log_turn("user", user_input)
-                    
-                    print("\n🧘 Sensei: ", end="", flush=True)
-                    
-                    response = await agent.chat(user_input, system_prompt)
-                    print(response)
-                    print()
-                    
-                    # Log assistant response
-                    logger.log_turn("assistant", response)
-                    
-                except KeyboardInterrupt:
-                    print("\n\n🧘 Sensei: The session ends, but the journey continues. Farewell, young grasshopper! 🙏\n")
-                    conv_id = logger.end_conversation(notes="Interrupted by user (Ctrl+C)")
-                    print(f"✅ Conversation {conv_id} saved to conversations.jsonl\n")
-                    break
-                except Exception as e:
-                    print(f"\n⚠️  An error occurred: {e}\n")
-                    import traceback
-                    traceback.print_exc()
-                    print("The sensei meditates... please try again.\n")
+                    user = input("🎓 You: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    await finish()
+                    return
+                if not user:
+                    continue
+                if user.lower() in {"exit", "quit", "bye", "goodbye"}:
+                    await finish()
+                    return
+                convo.log_turn("user", user)
+                print("\n🧘 Sensei is meditating...", end="\r", flush=True)
+                try:
+                    result = await agent.respond(user)
+                except LLMError as e:
+                    print(f"\n⚠️  {e}\n")
+                    audit.event("error", detail=str(e))
+                    continue
+                for rec in result.tool_calls:
+                    mark = {"ok": "🔧", "duplicate": "♻️ ", "blocked": "🛑", "error": "⚠️ "}[rec.status]
+                    print(f"   {mark} {rec.tool}({json.dumps(rec.args)}) [{rec.status}]")
+                print(f"🧘 Sensei: {result.text}\n")
+                convo.log_turn("assistant", result.text,
+                               tool_calls=[{"tool": r.tool, "args": r.args, "status": r.status}
+                                           for r in result.tool_calls])
+
+
+def cli() -> None:
+    p = argparse.ArgumentParser(description="Chat with Advisor Sensei")
+    p.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model (default {DEFAULT_MODEL})")
+    p.add_argument("--think", action="store_true", help="enable the model's thinking mode")
+    a = p.parse_args()
+    asyncio.run(main(a.model, a.think))
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli()
