@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP
 # WARNING level keeps "Processing request..." INFO lines out of the chat window
 mcp = FastMCP("Course Advisor Service", log_level="WARNING")
 
-MAX_SEARCH_RESULTS = 10  # a 4B model reasons better over 10 good hits than 20
+MAX_SEARCH_RESULTS = 8  # a 4B model reasons better over a few rich hits than many thin ones
 
 # Load course sections data
 course_sections = []
@@ -44,6 +44,22 @@ def normalize_text(text: str) -> str:
     text = re.sub(r'[^a-z0-9\s]', ' ', text)
     return text
 
+def section_summary(section: dict) -> dict:
+    """Compact per-section info a student cares about: when, seats, who."""
+    when = section.get("MeetingPatterns") or ""
+    when = " ".join(p.strip() for p in when.split("|")[:2]) or "TBA"  # drop the date range
+    enrolled, _, cap = (section.get("EnrolledCapacity") or "").partition("/")
+    seats = None
+    if enrolled.strip().isdigit() and cap.strip().isdigit():
+        seats = max(int(cap) - int(enrolled), 0)
+    return {
+        "section": section.get("SectionName"),
+        "when": when,
+        "seats_open": seats,
+        "status": section.get("SectionStatus"),
+        "instructor": section.get("Instructors") or "TBA",
+    }
+
 def course_code(section_name: str) -> str:
     """'CS 108-A' -> 'CS 108'. Labs stay separate: 'CS 108L-A' -> 'CS 108L'."""
     return section_name.rsplit("-", 1)[0].strip() if "-" in section_name else section_name
@@ -54,9 +70,9 @@ def find_courses(query: str) -> str:
     Search the Calvin University Fall 2025 catalog by topic. Use this first whenever
     the student describes an interest, goal, or subject. Pass 1-4 short topic keywords,
     not a full sentence (good: "programming introduction", bad: "I want to learn to code").
-    Returns up to 10 courses ranked by keyword match. Each course lists all of its
-    sections (e.g. CS 108 has sections "CS 108-A" and "CS 108-B"); sections of one
-    course are the same class at different times.
+    Returns up to 8 courses ranked by keyword match, each with its full catalog
+    description and every section's days/times, open seats, and instructor.
+    Sections of one course (CS 108-A, CS 108-B) are the same class at different times.
     """
     # print(f"[DEBUG] find_courses called with query: {query}")  # Uncomment for debugging
     
@@ -84,18 +100,19 @@ def find_courses(query: str) -> str:
             course = course_code(name)
             if course in by_course:
                 # Same course, another section (CS 108-A, CS 108-B): merge, don't repeat
-                by_course[course]["sections"].append(name)
+                by_course[course]["sections"].append(section_summary(section))
                 by_course[course]["score"] = max(by_course[course]["score"], score)
                 continue
             by_course[course] = {
                 "score": score,
                 "course": course,
                 "title": section.get("SectionTitle"),
-                "sections": [name],
+                "credits": section.get("SectionHours"),
+                "sections": [section_summary(section)],
                 "section_name": name,  # first section; pass to get_section_details
                 "subject": section.get("SectionSubject"),
                 "level": section.get("CourseLevel"),
-                "description_preview": section.get("CourseDescription", "")[:150] + "..."
+                "description": section.get("CourseDescription", ""),
             }
 
     results = sorted(by_course.values(), key=lambda x: x["score"], reverse=True)

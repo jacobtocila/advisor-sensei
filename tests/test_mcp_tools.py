@@ -54,15 +54,15 @@ class TestFindCourses:
         assert data["total_courses"] == 0
         assert data["results"] == []
     
-    def test_find_courses_includes_description_preview(self):
+    def test_find_courses_includes_description(self):
         """Test that results include description previews."""
         result = find_courses("mathematics")
         data = json.loads(result)
         
         if len(data["results"]) > 0:
             first_result = data["results"][0]
-            assert "description_preview" in first_result
-            assert isinstance(first_result["description_preview"], str)
+            assert "description" in first_result
+            assert isinstance(first_result["description"], str)
     
     def test_find_courses_chemistry(self):
         """Test chemistry course search."""
@@ -93,7 +93,26 @@ class TestCourseGrouping:
         courses = [r["course"] for r in data["results"]]
         assert len(courses) == len(set(courses))
         cs108 = next(r for r in data["results"] if r["course"] == "CS 108")
-        assert sorted(cs108["sections"]) == ["CS 108-A", "CS 108-B"]
+        assert sorted(sec["section"] for sec in cs108["sections"]) == ["CS 108-A", "CS 108-B"]
+
+    def test_sections_have_schedule_and_seats(self):
+        data = json.loads(find_courses("intro programming"))
+        cs108 = next(r for r in data["results"] if r["course"] == "CS 108")
+        sec = next(x for x in cs108["sections"] if x["section"] == "CS 108-A")
+        assert sec["when"] == "MWF 11:00 AM - 12:05 PM"   # date range dropped
+        assert sec["seats_open"] == 8                     # 8 enrolled of 16
+        assert sec["instructor"] and sec["status"] == "Open"
+
+    def test_full_description_not_cut(self):
+        """CS 106's key line ('alternative to CS 108') is near the end of its description."""
+        data = json.loads(find_courses("intro programming"))
+        cs106 = next(r for r in data["results"] if r["course"] == "CS 106")
+        assert "alternative to CS 108" in cs106["description"]
+
+    def test_worst_case_result_fits_agent_cap(self):
+        from sensei.agent import MAX_TOOL_RESULT_CHARS
+        for q in ["writing", "introduction", "history", "science research methods"]:
+            assert len(find_courses(q)) < MAX_TOOL_RESULT_CHARS
 
     def test_labs_stay_separate(self):
         data = json.loads(find_courses("intro programming"))

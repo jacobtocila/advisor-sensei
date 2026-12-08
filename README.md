@@ -33,6 +33,7 @@ ollama pull qwen3:4b
 
 uv run python -m sensei.agent                      # chat with the sensei
 uv run python -m sensei.agent --think              # ...with qwen3 thinking mode on
+uv run python -m sensei.agent --debug              # ...showing tool calls under each reply
 uv run python -m scripts.show_audit                # replay the last session, turn by turn
 uv run pytest                                      # run the tests
 uv run python -m scripts.performance_measurement   # benchmark the tools
@@ -54,7 +55,7 @@ uv run python -m scripts.analyze_conversations     # report on logged sessions
 | Duplicate calls | An identical call in the same turn reuses the earlier result |
 | Tool budget | Max 5 tool calls per turn, then the model must answer |
 | Error capture | A failing tool becomes an error message the model can recover from |
-| Size caps | Tool results capped at 6,000 chars; user messages at 1,000 |
+| Size caps | Tool results capped at 12,000 chars; user messages at 1,000 |
 | Grounding prompt | Model may only recommend courses a tool returned |
 
 ### Audit log

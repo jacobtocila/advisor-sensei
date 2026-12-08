@@ -30,7 +30,7 @@ FAREWELL = "SENSEI VANISH!"
 MAX_TOOL_CALLS_PER_TURN = 5      # stop runaway loops
 MAX_MODEL_STEPS_PER_TURN = 6     # model calls per turn (tool rounds + final answer)
 MAX_USER_MESSAGE_CHARS = 1000    # reject pasted essays / prompt-stuffing
-MAX_TOOL_RESULT_CHARS = 6000     # keep the small model's context window sane
+MAX_TOOL_RESULT_CHARS = 12000    # worst-case search is ~10K chars (~2.5K tokens)
 MAX_HISTORY_MESSAGES = 12        # past user/assistant messages sent each turn
 
 SYSTEM_PROMPT = """You are Sensei, the course advisor for Calvin University students. You are calm, \
@@ -49,9 +49,15 @@ at different times, so never list them as separate courses.
 ask one short question first.
 - Search with short topic keywords ("biology evolution"), not the student's whole sentence.
 - If a search finds nothing useful, say so and suggest different keywords. Do not guess.
-- Recommend 2-4 courses at most, each with one line on why it fits.
+- Recommend 2-4 courses at most. For each, give one or two sentences from its description on \
+what it covers and who it suits. When courses look alike, explain how they differ.
+- Mention days/times and open seats when they help the student choose. Point out full or closed sections.
+- If a description lists a prerequisite, mention it. Otherwise do not claim there is none; the \
+catalog data does not include most prerequisites.
+- If the right course depends on the student's major or year and you don't know it, ask.
 - You only advise on Calvin courses. Politely decline unrelated requests.
-- Reply only with your answer to the student. Never show your reasoning or plans."""
+- Reply only with your answer to the student. Never show your reasoning or plans, and never \
+mention tools, searches, or function calls; just say what you found."""
 
 
 class LLM(Protocol):
@@ -254,7 +260,7 @@ def _summarize_call(call: dict) -> dict:
 
 
 # ---- Terminal app -----------------------------------------------------------
-async def main(model: str, think: bool) -> None:
+async def main(model: str, think: bool, debug: bool = False) -> None:
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -289,14 +295,15 @@ async def main(model: str, think: bool) -> None:
                         "study, and I will search the Calvin catalog for your path.")
             print("\n" + "=" * 70)
             print(f"🧘 ADVISOR SENSEI   model: {model}   thinking: {'on' if think else 'off'}")
-            print(f"   tools: {', '.join(t.name for t in tools)}")
+            if debug:
+                print(f"   tools: {', '.join(t.name for t in tools)}")
             print("   type 'exit' to leave")
             print("=" * 70)
             print(f"\n🧘 Sensei: {greeting}\n")
             convo.log_turn("assistant", greeting)
 
             async def finish():
-                print("\n🧘 Sensei: May your path be clear, young grasshopper.\n")
+                print(f"\n🧘 Sensei: May your path be clear, young grasshopper. {FAREWELL}\n")
                 rating = notes = None
                 try:
                     raw = input("📝 Rate this conversation 1-5 (Enter to skip): ").strip()
@@ -307,7 +314,6 @@ async def main(model: str, think: bool) -> None:
                 convo.end_conversation(user_rating=rating, notes=notes)
                 audit.event("session_end", rating=rating, notes=notes)
                 print(f"✅ Saved session {audit.session_id} (logs/audit.jsonl)\n")
-                print(f"{FAREWELL}\n")  # always the very last line, no emoji
 
             while True:
                 try:
@@ -328,7 +334,8 @@ async def main(model: str, think: bool) -> None:
                     print(f"\n⚠️  {e}\n")
                     audit.event("error", detail=str(e))
                     continue
-                for rec in result.tool_calls:
+                print("\r\033[K", end="")  # erase the "meditating..." line
+                for rec in (result.tool_calls if debug else []):
                     mark = {"ok": "🔧", "duplicate": "♻️ ", "blocked": "🛑", "error": "⚠️ "}[rec.status]
                     print(f"   {mark} {rec.tool}({json.dumps(rec.args)}) [{rec.status}]")
                 print(f"🧘 Sensei: {result.text}\n")
@@ -341,8 +348,9 @@ def cli() -> None:
     p = argparse.ArgumentParser(description="Chat with Advisor Sensei")
     p.add_argument("--model", default=DEFAULT_MODEL, help=f"Ollama model (default {DEFAULT_MODEL})")
     p.add_argument("--think", action="store_true", help="enable the model's thinking mode")
+    p.add_argument("--debug", action="store_true", help="show tool calls under each reply")
     a = p.parse_args()
-    asyncio.run(main(a.model, a.think))
+    asyncio.run(main(a.model, a.think, a.debug))
 
 
 if __name__ == "__main__":

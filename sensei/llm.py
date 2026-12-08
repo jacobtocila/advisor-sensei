@@ -12,12 +12,13 @@ class LLMError(RuntimeError):
 
 class OllamaClient:
     def __init__(self, model: str, url: str = DEFAULT_URL, think: bool = False,
-                 temperature: float = 0.3, timeout: float = 120.0):
+                 temperature: float = 0.3, timeout: float = 120.0, num_ctx: int = 8192):
         self.model = model
         self.url = url
         self.think = think
         self.temperature = temperature
         self.timeout = timeout
+        self.num_ctx = num_ctx  # Ollama defaults to a small context; tool results need room
 
     async def chat(self, messages: list[dict], tools: list[dict] | None = None) -> dict:
         """Send one chat request. Returns Ollama's assistant message dict:
@@ -28,7 +29,7 @@ class OllamaClient:
             "messages": messages,
             "stream": False,
             "think": self.think,
-            "options": {"temperature": self.temperature},
+            "options": {"temperature": self.temperature, "num_ctx": self.num_ctx},
         }
         if tools:
             payload["tools"] = tools
