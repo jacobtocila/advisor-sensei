@@ -11,7 +11,7 @@ import json
 import pytest
 
 from sensei import agent as agent_mod
-from sensei.agent import SenseiAgent
+from sensei.agent import SenseiAgent, split_thinking
 from sensei.audit import AuditLog
 from sensei.mcp_service import mcp
 from sensei.tools import ToolValidationError, mcp_tool_to_ollama, parse_arguments, validate_arguments
@@ -224,8 +224,56 @@ class TestGuardrails:
         assert "clouded" in run(agent, "hello").text
 
     def test_system_prompt_keeps_persona(self):
-        assert "SENSEI VANISH!" in agent_mod.SYSTEM_PROMPT
+        assert "young grasshopper" in agent_mod.SYSTEM_PROMPT
         assert "Never invent" in agent_mod.SYSTEM_PROMPT
+        assert "SENSEI VANISH" not in agent_mod.SYSTEM_PROMPT  # app says it at exit only
+
+    def test_farewell_stripped_from_normal_replies(self, mcp_tools):
+        agent, _, _ = make(mcp_tools, say("Try CS 108.\n\nSENSEI VANISH!"))
+        assert run(agent, "code?").text == "Try CS 108."
+
+    def test_no_think_switch_when_thinking_off(self, mcp_tools):
+        off = SenseiAgent(FakeLLM(), mcp_tools, FakeTools())
+        on = SenseiAgent(FakeLLM(), mcp_tools, FakeTools(), think=True)
+        assert off.system_prompt.endswith("/no_think")
+        assert "/no_think" not in on.system_prompt
+
+
+# ---- thinking leaks ----------------------------------------------------------
+# The real qwen3:4b reply from the first live test: reasoning, then </think>, then the answer
+LEAKED = """Okay, let's see. The user wants to learn how to code as a beginner.
+I called the find_courses function...
+Yes, this should work.
+</think>
+
+Young grasshopper, here are two beginner-friendly coding courses."""
+
+
+class TestThinkingLeaks:
+    def test_qwen3_missing_open_tag(self):
+        visible, thinking = split_thinking(LEAKED)
+        assert visible == "Young grasshopper, here are two beginner-friendly coding courses."
+        assert thinking.startswith("Okay, let's see")
+
+    def test_full_think_block(self):
+        assert split_thinking("<think>hmm</think>Answer.") == ("Answer.", "hmm")
+
+    def test_unclosed_think(self):
+        assert split_thinking("Answer.<think>still going") == ("Answer.", "still going")
+
+    def test_clean_reply_untouched(self):
+        assert split_thinking("Just an answer.") == ("Just an answer.", None)
+
+    def test_agent_hides_leak_but_audits_it(self, mcp_tools, tmp_path):
+        audit = AuditLog(session_id="leak", path=tmp_path / "a.jsonl")
+        agent, _, _ = make(mcp_tools, use(call("find_courses", query="intro programming")),
+                           say(LEAKED), audit=audit)
+        r = run(agent, "how do I learn to code?")
+        assert "</think>" not in r.text and "Okay, let's see" not in r.text
+        events = [json.loads(l) for l in (tmp_path / "a.jsonl").read_text().splitlines()]
+        assert any(e["event"] == "guardrail" and e["rule"] == "thinking_leak" for e in events)
+        assert any(e["event"] == "model_reply" and (e["thinking"] or "").startswith("Okay")
+                   for e in events)
 
 
 # ---- audit log ---------------------------------------------------------------

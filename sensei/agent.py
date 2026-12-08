@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -32,7 +33,7 @@ MAX_USER_MESSAGE_CHARS = 1000    # reject pasted essays / prompt-stuffing
 MAX_TOOL_RESULT_CHARS = 6000     # keep the small model's context window sane
 MAX_HISTORY_MESSAGES = 12        # past user/assistant messages sent each turn
 
-SYSTEM_PROMPT = f"""You are Sensei, the course advisor for Calvin University students. You are calm, \
+SYSTEM_PROMPT = """You are Sensei, the course advisor for Calvin University students. You are calm, \
 patient, and wise, like an old martial-arts master. Call the student "young grasshopper" now and \
 then, and keep replies short: 2-5 sentences plus any course list.
 
@@ -41,14 +42,16 @@ You have tools that search the real Fall 2025 Calvin course catalog.
 Rules:
 - Recommend only courses that a tool returned in this conversation. Never invent a course, \
 section, title, time, or instructor.
-- Always write a course as its exact section name and title from the tool, e.g. "CS 108-A: Introduction to Computing".
+- Write a course as its course code and exact title from the tool, then its sections, e.g. \
+"CS 108: Introduction to Computing (sections A and B)". Sections of one course are the same class \
+at different times, so never list them as separate courses.
 - If the student's request is clear enough to search, search right away. If it is too vague, \
 ask one short question first.
 - Search with short topic keywords ("biology evolution"), not the student's whole sentence.
 - If a search finds nothing useful, say so and suggest different keywords. Do not guess.
 - Recommend 2-4 courses at most, each with one line on why it fits.
 - You only advise on Calvin courses. Politely decline unrelated requests.
-- When the student says goodbye, end your reply with "{FAREWELL}"."""
+- Reply only with your answer to the student. Never show your reasoning or plans."""
 
 
 class LLM(Protocol):
@@ -76,7 +79,8 @@ class TurnResult:
 
 class SenseiAgent:
     def __init__(self, llm: LLM, tools: list, execute_tool: ToolExecutor,
-                 audit: AuditLog | None = None, system_prompt: str = SYSTEM_PROMPT):
+                 audit: AuditLog | None = None, system_prompt: str = SYSTEM_PROMPT,
+                 think: bool = False):
         """
         llm:          anything with `async chat(messages, tools) -> message dict`
         tools:        MCP Tool objects from session.list_tools()
@@ -85,7 +89,8 @@ class SenseiAgent:
         self.llm = llm
         self.execute_tool = execute_tool
         self.audit = audit or NullAudit()
-        self.system_prompt = system_prompt
+        # qwen3 soft switch: backs up Ollama's think=false, which it sometimes ignores
+        self.system_prompt = system_prompt if think else system_prompt + "\n/no_think"
         self.ollama_tools = [mcp_tool_to_ollama(t) for t in tools]
         # Allowlist: the only tools the model may call, with their schemas
         self.schemas = {t["function"]["name"]: t["function"]["parameters"] for t in self.ollama_tools}
@@ -131,16 +136,21 @@ class SenseiAgent:
             reply = await self.llm.chat(messages, self.ollama_tools if offer_tools else None)
             latency = (time.perf_counter() - t0) * 1000
             calls = (reply.get("tool_calls") or []) if offer_tools else []
-            self.audit.event("model_reply", step=step, content=reply.get("content", ""),
-                             thinking=reply.get("thinking"), latency_ms=round(latency, 1),
+            visible, leaked = split_thinking(reply.get("content") or "")
+            thinking = "\n".join(t for t in (reply.get("thinking"), leaked) if t) or None
+            self.audit.event("model_reply", step=step, content=visible, thinking=thinking,
+                             latency_ms=round(latency, 1),
                              tool_calls=[_summarize_call(c) for c in calls])
+            if leaked:
+                self.audit.event("guardrail", rule="thinking_leak",
+                                 detail=f"{len(leaked)} chars", action="removed from reply")
 
             if not calls:
-                text = (reply.get("content") or "").strip()
+                # The farewell belongs to the app at the very end, never mid-conversation
+                text = visible.replace(FAREWELL, "").strip()
                 break
 
-            messages.append({"role": "assistant", "content": reply.get("content", ""),
-                             "tool_calls": calls})
+            messages.append({"role": "assistant", "content": visible, "tool_calls": calls})
             for call in calls:
                 if len(records) >= MAX_TOOL_CALLS_PER_TURN:
                     name = (call.get("function") or {}).get("name", "?")
@@ -212,6 +222,28 @@ class SenseiAgent:
         return name, result
 
 
+_THINK_BLOCK = re.compile(r"<think>(.*?)</think>", re.S)
+
+
+def split_thinking(text: str) -> tuple[str, str | None]:
+    """Separate leaked reasoning from the real reply.
+
+    Handles <think>...</think> blocks, and the qwen3 case where the opening tag
+    was in the prompt template so the reply is "reasoning...</think>answer".
+    Returns (visible_text, thinking_or_None).
+    """
+    found: list[str] = []
+    text = _THINK_BLOCK.sub(lambda m: found.append(m.group(1)) or "", text)
+    if "</think>" in text:                       # opening tag missing
+        before, text = text.rsplit("</think>", 1)
+        found.append(before.replace("<think>", ""))
+    elif "<think>" in text:                      # never closed: rest is reasoning
+        text, after = text.split("<think>", 1)
+        found.append(after)
+    thinking = "\n".join(t.strip() for t in found if t.strip()) or None
+    return text.strip(), thinking
+
+
 def _error(msg: str) -> str:
     return json.dumps({"error": msg})
 
@@ -246,7 +278,8 @@ async def main(model: str, think: bool) -> None:
 
             audit = AuditLog()
             convo = ConversationLogger()
-            agent = SenseiAgent(OllamaClient(model, think=think), tools, execute_tool, audit)
+            agent = SenseiAgent(OllamaClient(model, think=think), tools, execute_tool, audit,
+                                think=think)
             audit.event("session_start", model=model, think=think,
                         tools=[t.name for t in tools])
             convo.start_conversation(conversation_id=audit.session_id)
@@ -263,7 +296,7 @@ async def main(model: str, think: bool) -> None:
             convo.log_turn("assistant", greeting)
 
             async def finish():
-                print(f"\n🧘 Sensei: May your path be clear, young grasshopper. {FAREWELL} 💨\n")
+                print("\n🧘 Sensei: May your path be clear, young grasshopper.\n")
                 rating = notes = None
                 try:
                     raw = input("📝 Rate this conversation 1-5 (Enter to skip): ").strip()
@@ -274,6 +307,7 @@ async def main(model: str, think: bool) -> None:
                 convo.end_conversation(user_rating=rating, notes=notes)
                 audit.event("session_end", rating=rating, notes=notes)
                 print(f"✅ Saved session {audit.session_id} (logs/audit.jsonl)\n")
+                print(f"{FAREWELL}\n")  # always the very last line, no emoji
 
             while True:
                 try:

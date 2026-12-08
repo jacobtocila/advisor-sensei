@@ -51,7 +51,7 @@ class TestFindCourses:
         result = find_courses("zzznonexistentsubjectzzz123")
         data = json.loads(result)
         
-        assert data["total_results"] == 0
+        assert data["total_courses"] == 0
         assert data["results"] == []
     
     def test_find_courses_includes_description_preview(self):
@@ -80,9 +80,25 @@ class TestFindCourses:
         duration = time.time() - start
         
         data = json.loads(result)
-        print(f"\n⏱️  Search took {duration:.3f} seconds, returned {data['total_results']} results")
+        print(f"\n⏱️  Search took {duration:.3f} seconds, returned {data['total_courses']} results")
         
         assert duration < 2.0, f"Search too slow: {duration:.3f}s"
+
+
+class TestCourseGrouping:
+    """Sections of the same course (CS 108-A, CS 108-B) come back as one result."""
+
+    def test_sections_merged_into_one_course(self):
+        data = json.loads(find_courses("intro programming"))
+        courses = [r["course"] for r in data["results"]]
+        assert len(courses) == len(set(courses))
+        cs108 = next(r for r in data["results"] if r["course"] == "CS 108")
+        assert sorted(cs108["sections"]) == ["CS 108-A", "CS 108-B"]
+
+    def test_labs_stay_separate(self):
+        data = json.loads(find_courses("intro programming"))
+        courses = {r["course"] for r in data["results"]}
+        assert {"CS 108", "CS 108L"} <= courses
 
 
 class TestFindSectionsByDepartment:

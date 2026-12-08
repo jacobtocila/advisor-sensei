@@ -44,13 +44,19 @@ def normalize_text(text: str) -> str:
     text = re.sub(r'[^a-z0-9\s]', ' ', text)
     return text
 
+def course_code(section_name: str) -> str:
+    """'CS 108-A' -> 'CS 108'. Labs stay separate: 'CS 108L-A' -> 'CS 108L'."""
+    return section_name.rsplit("-", 1)[0].strip() if "-" in section_name else section_name
+
 @mcp.tool()
 def find_courses(query: str) -> str:
     """
     Search the Calvin University Fall 2025 catalog by topic. Use this first whenever
     the student describes an interest, goal, or subject. Pass 1-4 short topic keywords,
     not a full sentence (good: "programming introduction", bad: "I want to learn to code").
-    Returns up to 20 sections ranked by keyword match, each with its exact section_name.
+    Returns up to 10 courses ranked by keyword match. Each course lists all of its
+    sections (e.g. CS 108 has sections "CS 108-A" and "CS 108-B"); sections of one
+    course are the same class at different times.
     """
     # print(f"[DEBUG] find_courses called with query: {query}")  # Uncomment for debugging
     
@@ -58,7 +64,7 @@ def find_courses(query: str) -> str:
         return json.dumps({"error": "Query cannot be empty", "results": []})
     
     query_tokens = set(normalize_text(query).split())
-    results = []
+    by_course: dict[str, dict] = {}
     
     for section in course_sections:
         # Build searchable text from multiple fields
@@ -74,21 +80,29 @@ def find_courses(query: str) -> str:
         
         if len(overlap) > 0:
             score = len(overlap) / len(query_tokens)
-            results.append({
+            name = section.get("SectionName", "")
+            course = course_code(name)
+            if course in by_course:
+                # Same course, another section (CS 108-A, CS 108-B): merge, don't repeat
+                by_course[course]["sections"].append(name)
+                by_course[course]["score"] = max(by_course[course]["score"], score)
+                continue
+            by_course[course] = {
                 "score": score,
-                "section_name": section.get("SectionName"),
+                "course": course,
                 "title": section.get("SectionTitle"),
+                "sections": [name],
+                "section_name": name,  # first section; pass to get_section_details
                 "subject": section.get("SectionSubject"),
                 "level": section.get("CourseLevel"),
                 "description_preview": section.get("CourseDescription", "")[:150] + "..."
-            })
-    
-    # Sort by relevance score
-    results.sort(key=lambda x: x["score"], reverse=True)
-    
+            }
+
+    results = sorted(by_course.values(), key=lambda x: x["score"], reverse=True)
+
     return json.dumps({
         "query": query,
-        "total_results": len(results),
+        "total_courses": len(results),
         "results": results[:MAX_SEARCH_RESULTS]
     })
 
