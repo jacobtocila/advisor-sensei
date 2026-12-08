@@ -1,0 +1,52 @@
+{
+  "timestamp": "2025-10-16 23:39:04",
+  "latency": {
+    "find_courses": {
+      "mean": 0.006402802467346191,
+      "median": 0.006413578987121582,
+      "std_dev": 0.0003301537912390874,
+      "min": 0.00591588020324707,
+      "max": 0.007030010223388672
+    },
+    "find_sections_by_department": {
+      "mean": 6.1798095703125e-05,
+      "median": 5.614757537841797e-05,
+      "std_dev": 1.3331936411044949e-05,
+      "min": 5.4836273193359375e-05,
+      "max": 9.703636169433594e-05
+    },
+    "get_section_details": {
+      "mean": 6.771087646484375e-06,
+      "median": 6.556510925292969e-06,
+      "std_dev": 2.133072873353424e-06,
+      "min": 4.0531158447265625e-06,
+      "max": 1.1920928955078125e-05
+    }
+  },
+  "throughput": {
+    "find_courses": {
+      "total_calls": 846,
+      "duration_seconds": 5.000916004180908,
+      "calls_per_second": 169.16900809626074
+    },
+    "find_sections_by_department": {
+      "total_calls": 84839,
+      "duration_seconds": 5.000033855438232,
+      "calls_per_second": 16967.68511031696
+    }
+  },
+  "result_sizes": {
+    "find_courses": {
+      "avg_size_bytes": 5439,
+      "max_size_bytes": 7046,
+      "avg_result_count": 16.2,
+      "max_result_count": 20
+    },
+    "find_sections_by_department": {
+      "avg_size_bytes": 3288.6,
+      "max_size_bytes": 5250,
+      "avg_result_count": 28.2,
+      "max_result_count": 45
+    }
+  }
+}

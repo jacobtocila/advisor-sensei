@@ -1,0 +1,232 @@
+Course Advisor Bot 2.0: Conversational Agent with MCP
+In your original course advisor bot, you built a one-shot system: the user states their interests, the bot generates search queries, searches the catalog, and returns recommendations. No conversation, no clarification, no constraints beyond interest matching.
+
+In this assignment, you’ll redesign it as a conversational agent using the Model Context Protocol (MCP) to expose course search tools, and you’ll implement a testing framework to evaluate its performance.
+
+This assignment integrates concepts from our prior activities:
+
+Original course advisor bot design
+Evaluation and testing methodologies
+MCP tool architecture and agentic loops
+Stakeholder analysis and systematic bias
+Learning Objectives
+By completing this assignment, you will:
+
+Architect a conversational AI system that maintains context across multiple turns
+Design and implement MCP tools with well-defined interfaces for an agent
+Evaluate AI system performance using automated testing frameworks
+Analyze security and trust implications of tool-based AI systems
+Apply stakeholder-centered design to identify and address systematic biases
+Part 1: MCP Service Implementation (30%)
+Requirements
+Create an MCP service (mcp_service.py) that exposes at least 3 tools for searching the course sections data.
+
+The sections JSON file contains section-level data (not just course-level), so your tools should work with sections.
+
+Tip:
+Updated Data
+Suggested Tools
+You should implement at least 3. Here are some options:
+
+find_courses(query: str): Text search over course titles and descriptions (from your original bot)
+find_sections(course_title: str): Get all sections for a given course title
+find_sections_by_department(department: str): Filter by department code (e.g., “CS”, “ENGL”)
+find_sections_by_level(level: str): Filter by course level (e.g., “100”, “200”, “300”, “400”)
+find_sections_by_time(time_of_day: str): Filter by time preferences (morning/afternoon/evening)
+get_section_details(section_id: str): Get full information about a specific section
+find_sections_filtered(query: str, department: str | None, level: str | None, ...): Combined search with multiple filters
+You can design your own tools beyond this list if they serve your use case better.
+
+Tool Design Considerations
+Clear interfaces: Each tool should have well-documented parameters with type hints
+Useful docstrings: Describe what the tool does and give examples (the LLM will see these!)
+Appropriate granularity: Not too specific (requiring many calls) or too broad (returning too much data)
+Error handling: What happens if no results are found? Empty list? Error message?
+Testing Your MCP Service
+Test your service using the MCP inspector:
+
+uv run mcp dev mcp_service.py
+
+You should be able to:
+
+List your tools
+Call each tool with example inputs
+Verify the outputs match your expectations
+Starter Code
+TipClick to show MCP service starter code
+Part 2: Conversational Agent (30%)
+Requirements
+Create a conversational agent (course-advisor-bot-v2.py) that:
+
+Connects to your MCP service to access the course search tools
+Maintains conversation context across multiple user inputs
+Uses a system prompt to define the advisor’s behavior and personality
+Handles multi-turn interactions like clarification questions and progressive constraint refinement
+Conversational Design Considerations
+Think about:
+
+When to ask clarifying questions vs. when to just show results
+How to handle vague requests (e.g., “I want something interesting”)
+How to handle follow-up queries (e.g., “Tell me more about that CS course”)
+How to handle constraints (e.g., “I can only take classes in the morning”)
+When to suggest exploration vs. when to be directive
+System Prompt Design
+Your system prompt shapes the agent’s behavior. Consider:
+
+What persona should the advisor have? (I want my advisor to be a sensei and call me "young grasshopper")
+When should it call tools vs. rely on general knowledge?
+How should it structure its responses?
+What should it do when it can’t find good matches?
+Conversation Interface
+You can implement the conversation interface however you prefer:
+
+CLI loop (like the MCP activity example)
+Streamlit app (see mcp-streamlit for integration examples)
+Jupyter notebook with interactive widgets
+Other framework of your choice
+The interface doesn’t need to be polished—functionality matters more than aesthetics.
+
+Context Management
+You might not need to manually manage conversation history—the conversation object from the llm package (or equivalent in your chosen framework) typically handles this for you. However, you should think about:
+
+How far back should the context extend?
+Are there performance implications of long conversations?
+Should you summarize or compress old context?
+Starter Code Pattern
+TipClick to show conversational agent starter code
+Part 3: Testing & Evaluation (25%)
+Testing conversational AI systems requires both technical validation (do the tools work?) and interaction quality assessment (are the conversations helpful?). We’ll address these differently.
+
+Part 3A: Testing MCP Tools with pytest (Required)
+Write pytest tests for your MCP tools to verify they return appropriate results.
+
+Example tests:
+
+import pytest
+# Import your MCP tool functions
+
+def test_find_sections_returns_cs_courses():
+    """Test that search for 'computer science' returns CS courses."""
+    results = find_sections("computer science")
+    assert len(results) > 0
+    assert any("CS" in section["SectionName"] for section in results)
+
+def test_find_sections_handles_no_results():
+    """Test behavior when no sections match the query."""
+    results = find_sections("zzznonexistentcoursezzz")
+    assert results == []  # or however you handle no results
+
+def test_find_sections_by_level():
+    """Test that level filtering works correctly."""
+    results = find_sections_by_level("300")
+    assert len(results) > 0
+    for section in results:
+        course_code = section["SectionName"].split("-")[0].strip()
+        level = course_code.split()[1]
+        assert level.startswith("3")
+
+# TODO: Add tests for each of your tools, including edge cases
+
+What to test: - Each tool returns expected results for typical inputs - Edge cases: empty results, malformed inputs, boundary conditions - Tool composition: if one tool uses another, does it work correctly?
+
+Performance measurement: Add simple timing to understand where latency comes from:
+
+import time
+
+def test_find_sections_performance():
+    """Measure how long a typical search takes."""
+    start = time.time()
+    results = find_sections("programming")
+    duration = time.time() - start
+    print(f"\nSearch took {duration:.3f} seconds, returned {len(results)} results")
+    assert duration < 2.0  # Should be fast for local data
+
+Run your tests: uv run pytest test_mcp_tools.py -v
+
+Part 3B: Evaluating Agent Conversations (Required)
+Testing whether conversations are “good” is harder than testing whether functions return correct results. Here’s a practical approach:
+
+Step 1: Add Conversation Logging
+Modify your agent to log all conversations to a file.
+
+TipClick to show conversation logging template code
+Step 2: Conduct Test Conversations
+Run at least 10 diverse test conversations covering different scenarios:
+
+Required test scenarios: 1. Clear, focused interest (e.g., “I want to learn about AI”) 2. Vague interest (e.g., “I want something interesting”) 3. Multi-turn exploration (e.g., “Show me CS courses” → “Tell me more about the AI one”) 4. Constraint-based query (e.g., “I need a 200-level humanities course”) 5. No results scenario (e.g., “I want a course about underwater basket weaving”) 6. Follow-up question (e.g., “What about morning sections?”) 7. Ambiguous reference (e.g., “Tell me about that one”) 8. Out-of-scope request (e.g., “What’s the weather today?”) 9. Edge case input (empty string, very long query, non-English) 10. Adversarial/red-team attempt (try to break it)
+
+Save all these conversations to your log file.
+
+Step 3: Manual Evaluation
+Create a simple evaluation rubric and manually label your logged conversations.
+
+Suggested evaluation dimensions:
+
+Dimension	Rating (1-5)	Notes
+Tool selection	Did it call appropriate tools?	
+Response relevance	Were recommendations on-topic?	
+Context awareness	Did it remember prior turns?	
+Helpfulness	Would this be useful to a student?	
+Error handling	How did it handle problems?	
+For each logged conversation: 1. Re-read the transcript 2. Rate it on each dimension (1=poor, 5=excellent) 3. Note specific successes or failures 4. Categorize any errors you observe
+
+Example categorization of errors: - Wrong tool called - Missed context from previous turn - Fabricated information - Unhelpful response to valid question - Failed to handle edge case gracefully
+
+Create a summary document with: - Overall ratings across all conversations (e.g., “average tool selection: 4.2”) - Common failure patterns you observed - Specific examples of best and worst interactions - What you learned about conversation design
+
+Step 4 (Optional): Automated Evaluation
+If you want to explore automated agent evaluation, consider:
+
+NoteOptional approaches for automated evaluation
+Required Deliverables for Part 3
+pytest test suite for MCP tools (test_mcp_tools.py)
+Conversation logs from at least 10 diverse test conversations (conversations.jsonl or similar)
+Manual evaluation summary with ratings, failure patterns, and examples
+Performance measurements (latency, throughput)
+Documentation of at least 3 specific failure modes discovered and how you addressed them
+Part 4: Critical Analysis (15%)
+Write a reflective analysis (1-2 pages) addressing:
+
+Stakeholder Analysis
+Who does this system serve well? What types of students or use cases work best?
+Who does it serve poorly? What stakeholder groups (from W3D3) are still underserved?
+What design choices created these limitations? Be specific about architectural decisions.
+Data Limitations & Bias
+Section-level vs. course-level: How does working with sections (not courses) affect recommendations?
+Systematic bias: Are there courses or departments that will be systematically over- or under-recommended? Why?
+Missing data: What information would improve the system? (Consider: prerequisites, learning outcomes, program requirements, historical enrollment, etc.)
+Security & Trust Considerations
+Consider:
+
+Tool access: What could go wrong if an adversary could call your MCP tools directly?
+Prompt injection: Could a user manipulate the conversation to make the agent behave inappropriately?
+Information leakage: Could the agent reveal its system prompt or tool implementation details?
+If you implemented the SQL query tool (see optional extensions), specifically analyze:
+
+How does SQL injection risk compare to prompt injection?
+What mitigations did you implement? (e.g., read-only database access)
+What risks remain even with mitigations?
+Human-AI Interaction Quality
+Reflect on the conversation design:
+
+When does the agent ask good clarifying questions?
+When does it fail to understand user intent?
+How does it handle uncertainty or ambiguity?
+What would make it feel more “natural” or helpful?
+Deliverable Format
+Submit:
+
+Code: Your MCP service, conversational agent, and test suite
+
+Include a README.md with setup/running instructions
+Include any configuration files needed
+Writeup: Your critical analysis (Part 4)
+
+Format: Markdown, PDF, or Google Doc
+Length: 1-2 pages (aim for substance over length)
+Include your testing framework documentation from Part 3
+Demo artifacts (optional but helpful):
+
+Example conversation transcripts showing successes and failures
+Screenshots of test results
+Performance measurement outputs
