@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- advisor-sensei ---
+.DS_Store
+logs/
+~$*

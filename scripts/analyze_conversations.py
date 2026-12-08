@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Analyze logged conversations and generate evaluation report.
-Usage: python3 analyze_conversations.py
+Usage: python -m scripts.analyze_conversations
 """
 
 import json
@@ -9,7 +9,9 @@ from pathlib import Path
 from collections import Counter, defaultdict
 from datetime import datetime
 
-def load_conversations(log_file="conversations.jsonl"):
+from sensei.paths import EVAL_DIR, LOG_FILE
+
+def load_conversations(log_file=LOG_FILE):
     """Load all conversations from JSONL file"""
     conversations = []
     log_path = Path(log_file)
@@ -203,7 +205,7 @@ def print_failure_report(failure_patterns):
     
     print("="*70 + "\n")
 
-def generate_markdown_report(conversations, stats, interesting, failure_patterns, output_file="evaluation_report.md"):
+def generate_markdown_report(conversations, stats, interesting, failure_patterns, output_file=EVAL_DIR / "evaluation_report.md"):
     """Generate a detailed markdown report"""
     with open(output_file, "w") as f:
         f.write("# Course Advisor Bot v2.0 - Evaluation Report\n\n")

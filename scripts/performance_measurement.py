@@ -11,8 +11,8 @@ import os
 from statistics import mean, median, stdev
 
 # Import MCP tools for direct testing
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from mcp_service import find_courses, find_sections_by_department, get_section_details, load_sections
+from sensei.mcp_service import find_courses, find_sections_by_department, get_section_details, load_sections
+from sensei.paths import EVAL_DIR
 
 # Load data
 load_sections()
@@ -223,7 +223,7 @@ def run_performance_tests():
         }
     }
     
-    with open("performance_results.json", "w") as f:
+    with open(EVAL_DIR / "performance_results.json", "w") as f:
         json.dump(results, f, indent=2)
     
     print("📁 Detailed results saved to performance_results.json\n")

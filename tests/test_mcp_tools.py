@@ -8,7 +8,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 # Import the tool functions directly from mcp_service
-from mcp_service import find_courses, find_sections_by_department, get_section_details, get_conversation_context, load_sections
+from sensei.mcp_service import find_courses, find_sections_by_department, get_section_details, get_conversation_context, load_sections
 
 # Load sections before running tests
 load_sections()

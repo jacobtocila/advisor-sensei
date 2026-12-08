@@ -3,12 +3,12 @@ import json
 import httpx
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-from conversation_logger import ConversationLogger
+from sensei.conversation_logger import ConversationLogger
 
 # MCP server configuration
 server_params = StdioServerParameters(
     command="uv",
-    args=["run", "mcp_service.py"],
+    args=["run", "python", "-m", "sensei.mcp_service"],
 )
 
 # Ollama configuration
@@ -58,13 +58,18 @@ class SmartOllamaAgent:
         """Detect what the user wants and which tool to call"""
         message_lower = user_message.lower()
         
-        # Check for specific section details request
-        if any(word in message_lower for word in ["time", "when", "schedule", "meet", "location", "where", "instructor", "who teaches"]):
-            # Look for section name in recent context
-            for msg in reversed(self.conversation_history[-5:]):
-                if msg["role"] == "assistant" and any(char.isdigit() for char in msg["content"]):
-                    # Might contain section names, but need explicit request
-                    return {"action": "ask_which_section"}
+        # Check if asking for more details about a specific course
+        if any(word in message_lower for word in ["tell me more", "more about", "details about", "what time", "when does", "who teaches", "where is"]):
+            # If they mention a specific section in the message
+            import re
+            section_pattern = r'\b[A-Z]{2,4}\s+\d{3}[A-Z]?-[A-Z0-9]+\b'
+            matches = re.findall(section_pattern, user_message.upper())
+            if matches:
+                return {"action": "get_details", "section_name": matches[0]}
+        
+        # Check if this is a follow-up question (short response)
+        if len(user_message.split()) < 5:
+            return {"action": "chat"}  # Just continue conversation
         
         # Check for department-specific request
         departments = ["CS", "MATH", "ENGL", "CHEM", "DATA", "PHYS", "BIO", "PSYCH", "HIST", "PHIL"]
@@ -73,15 +78,26 @@ class SmartOllamaAgent:
                 if "all" in message_lower or "list" in message_lower or "what" in message_lower:
                     return {"action": "list_department", "department": dept}
         
-        # Default: search for courses
+        # Check if they're answering a question (don't search immediately)
+        conversation_starters = ["i want", "i'm interested", "show me", "find me", "recommend"]
+        is_initial_query = any(starter in message_lower for starter in conversation_starters)
+        
+        # Only search if it's an initial query or they've been asked 2+ questions
+        turns_in_conversation = len(self.conversation_history) // 2  # Rough estimate
+        
+        if is_initial_query and turns_in_conversation < 3:
+            # Early in conversation - ask questions instead of searching
+            return {"action": "chat"}
+        
+        # After 3+ turns or explicit search request, do the search
         # Extract keywords (remove common filler words)
-        filler_words = {"i", "want", "to", "learn", "about", "interested", "in", "take", "course", "class", "classes", "courses", "a", "an", "the", "some", "show", "me", "find"}
+        filler_words = {"i", "want", "to", "learn", "about", "interested", "in", "take", "course", "class", "classes", "courses", "a", "an", "the", "some", "show", "me", "find", "like", "would", "love", "really"}
         keywords = [word for word in message_lower.split() if word not in filler_words and len(word) > 2]
         
-        if keywords:
+        if keywords and turns_in_conversation >= 3:
             return {"action": "search_courses", "query": " ".join(keywords)}
         
-        return {"action": "chat"}  # Just chat, no tool needed
+        return {"action": "chat"}  # Default to continuing conversation
     
     async def chat(self, user_message: str, system_prompt: str = None) -> str:
         """Send a message and get response with automatic tool calling"""
@@ -97,7 +113,25 @@ class SmartOllamaAgent:
         intent = self.detect_intent(user_message) if user_message else {"action": "chat"}
         tool_context = ""
         
-        if intent["action"] == "search_courses":
+        if intent["action"] == "get_details":
+            # Get specific section details
+            section_name = intent["section_name"]
+            details = await self.call_tool("get_section_details", {"section_name": section_name})
+            
+            if "error" not in details:
+                tool_context = f"\n\n--- SECTION DETAILS FOR {section_name} ---\n"
+                tool_context += f"Title: {details.get('title', 'N/A')}\n"
+                tool_context += f"Meeting Times: {details.get('meeting_patterns', 'N/A')}\n"
+                tool_context += f"Location: {details.get('location', 'N/A')}\n"
+                tool_context += f"Instructor: Information not available\n"
+                tool_context += f"Hours: {details.get('hours', 'N/A')}\n"
+                tool_context += f"Status: {details.get('status', 'N/A')}\n"
+                tool_context += f"Capacity: {details.get('enrolled_capacity', 'N/A')}\n"
+                tool_context += "--- END DETAILS ---\n\nShare these details with the student."
+            else:
+                tool_context = f"\n\n--- Could not find details for {section_name} ---\n"
+        
+        elif intent["action"] == "search_courses":
             # Automatically search for courses
             query = intent["query"]
             if DEBUG_MODE:
@@ -216,21 +250,36 @@ async def main():
             # Sensei system prompt
             system_prompt = """You are a wise sensei advisor at Calvin University. Call students "young grasshopper."
 
-CRITICAL RULES - NEVER BREAK THESE:
-1. ONLY recommend courses that appear in "COURSE DATABASE RESULTS" sections
-2. COPY section names EXACTLY - character by character (e.g., "CS 108-A" not "CS 106-A")
-3. COPY course titles EXACTLY - word by word from the database
-4. If a course is NOT in the database results, DO NOT mention it
-5. Maximum 3 sentences per response
-6. Present 2-3 courses maximum
+YOUR MISSION: Have a genuine conversation to understand the student deeply before recommending courses.
 
-If database results are provided, your response format:
-"Ah, young grasshopper seeks [topic]! I recommend:
-1. [EXACT SECTION NAME]: [EXACT TITLE] - [one sentence why]
-2. [EXACT SECTION NAME]: [EXACT TITLE] - [one sentence why]"
+CONVERSATION FLOW:
+1. First response: Greet warmly and ask ONE specific question about their interests or background
+2. Based on their answer: Ask 1-2 follow-up questions to understand better (Why this interest? What experience do they have? What are their goals?)
+3. After 2-3 exchanges: Use find_courses to search and present 2-3 relevant courses
+4. After recommending: Ask if they want more details, or offer to explore related areas
 
-NEVER create course codes like "CS 106" or "CS 220" or "CS 301" if they're not in the database results.
-NEVER modify descriptions or titles from what's provided."""
+CRITICAL RULES:
+- NEVER recommend courses without first using find_courses tool
+- ONLY mention courses that appear in search results - copy section names EXACTLY
+- Ask clarifying questions BEFORE searching to get better results
+- Be conversational and curious - show genuine interest in the student's journey
+- After recommendations, offer to dive deeper (meeting times, related courses, prerequisites)
+
+STYLE:
+- Wise but warm - use "young grasshopper" and sensei wisdom
+- Ask thoughtful questions to understand their path
+- 2-3 sentences per response, conversational tone
+- Encourage exploration and curiosity
+
+Example good conversation:
+Student: "I want to learn programming"
+You: "Ah, young grasshopper seeks the way of code! Tell me, what draws you to programming? Are you interested in building websites, analyzing data, creating games, or something else?"
+Student: "I want to build websites"
+You: "Excellent! Building for the web is a valuable skill. Have you worked with any web technologies before, or would this be your first journey into web development?"
+Student: "First time"
+You: [NOW search with find_courses(query="web development programming introduction") and recommend from results]
+
+Remember: Conversation first, recommendations second. Build understanding before prescribing solutions."""
 
             # Start logging
             logger.start_conversation()

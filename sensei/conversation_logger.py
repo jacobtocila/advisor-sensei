@@ -3,10 +3,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from sensei.paths import LOG_FILE
+
 class ConversationLogger:
     """Logs conversations to JSONL format for later evaluation"""
     
-    def __init__(self, log_file="conversations.jsonl"):
+    def __init__(self, log_file=LOG_FILE):
         self.log_file = Path(log_file)
         self.current_conversation = None
         self.conversation_start_time = None
@@ -59,6 +61,7 @@ class ConversationLogger:
             self.current_conversation["notes"] = notes
         
         # Append to JSONL file
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
         with open(self.log_file, "a") as f:
             f.write(json.dumps(self.current_conversation) + "\n")
         
@@ -77,7 +80,7 @@ class ConversationLogger:
         self.current_conversation["metadata"].update(kwargs)
 
 
-def load_conversations(log_file="conversations.jsonl"):
+def load_conversations(log_file=LOG_FILE):
     """Load all logged conversations from JSONL file"""
     conversations = []
     log_path = Path(log_file)

@@ -1,6 +1,8 @@
 # uv run mcp dev mcp_service.py
 
 import json
+
+from sensei.paths import DATA_FILE
 import re
 from mcp.server.fastmcp import FastMCP
 
@@ -13,7 +15,7 @@ def load_sections():
     """Load sections from JSON file"""
     global course_sections
     try:
-        with open("AY25FA25_Sections.json", "r") as f:
+        with open(DATA_FILE, "r") as f:
             sections = json.load(f)
         # Filter for undergraduate courses at Grand Rapids Campus
         course_sections = [
